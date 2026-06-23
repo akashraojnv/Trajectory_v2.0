@@ -212,10 +212,20 @@ class TrajectoryPage(QWidget):
         self.leveling_tau.setValue(600)
         self.leveling_tau.setSuffix(" s")
         self.output_spacing = QDoubleSpinBox()
-        self.output_spacing.setRange(0.1, 100)
+        self.output_spacing.setRange(0.01, 100)
         self.output_spacing.setDecimals(2)
         self.output_spacing.setValue(1.0)
         self.output_spacing.setSuffix(" m")
+        self.output_spacing_all_rows = QCheckBox("Use every INS row")
+        self.output_spacing_all_rows.setToolTip("Disable distance resampling and emit one row for every available INS sample inside the marker window.")
+        self.output_spacing_all_rows.toggled.connect(self.output_spacing.setDisabled)
+        spacing_host = QWidget()
+        spacing_layout = QHBoxLayout(spacing_host)
+        spacing_layout.setContentsMargins(0, 0, 0, 0)
+        spacing_layout.setSpacing(10)
+        spacing_layout.addWidget(self.output_spacing)
+        spacing_layout.addWidget(self.output_spacing_all_rows)
+        spacing_layout.addStretch()
         self.heading_plan = QComboBox()
         self.heading_plan.addItem("Marker-smoothed (recommended)", "marker-smooth")
         self.heading_plan.addItem("Raw gyro + segment anchoring", "none")
@@ -227,7 +237,7 @@ class TrajectoryPage(QWidget):
         form.addRow("Launcher latitude", self.latitude)
         form.addRow("IMU forward axis", self.forward_axis)
         form.addRow("Leveling time constant", self.leveling_tau)
-        form.addRow("Output spacing", self.output_spacing)
+        form.addRow("Output spacing", spacing_host)
         form.addRow("Heading plan", self.heading_plan)
         form.addRow("", self.refine)
         p2.layout().addLayout(form)
@@ -370,15 +380,16 @@ class TrajectoryPage(QWidget):
             dia.setDecimals(3)
             dia.setFixedWidth(96)
             dia.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            dia.setValue(saved[row][0] if row < len(saved) else 125.0)
+            dia.setValue(saved[row][0] if row < len(saved) else 126.6)
             dia.setToolTip("Wheel diameter in millimetres")
             counts = QDoubleSpinBox()
-            counts.setRange(0.001, 1000000.0)
+            counts.setRange(0.0, 1000000.0)
             counts.setDecimals(3)
+            counts.setSpecialValueText("Auto")
             counts.setFixedWidth(96)
             counts.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            counts.setValue(saved[row][1] if row < len(saved) else 4.0)
-            counts.setToolTip("Odometer counts per full wheel revolution")
+            counts.setValue(saved[row][1] if row < len(saved) else 0.0)
+            counts.setToolTip("Odometer counts per full wheel revolution. Use Auto to match reconstruct_trajectory.py auto selection.")
             self.wheel_grid.addWidget(label, row, 0)
             self.wheel_grid.addWidget(dia, row, 1)
             self.wheel_grid.addWidget(counts, row, 2)
@@ -449,8 +460,9 @@ class TrajectoryPage(QWidget):
             forward_axis=self.forward_axis.currentText(),
             refine_heading=self.refine.isChecked(),
             leveling_tau=self.leveling_tau.value(),
-            output_spacing_m=self.output_spacing.value(),
+            output_spacing_m=None if self.output_spacing_all_rows.isChecked() else self.output_spacing.value(),
             heading_refinement=self.heading_plan.currentData(),
+            output_dir=os.path.join(self.folder_edit.text().strip(), "trajectory_output"),
         )
         self._set_running(True)
         self.progress.setValue(0)
@@ -473,6 +485,8 @@ class TrajectoryPage(QWidget):
         self.folder_edit.setEnabled(not running)
         self.wheel_count.setEnabled(not running)
         self.wheel_scroll.setEnabled(not running)
+        self.output_spacing_all_rows.setEnabled(not running)
+        self.output_spacing.setEnabled((not running) and (not self.output_spacing_all_rows.isChecked()))
         self.run_button.setText("Reconstructing..." if running else "Run reconstruction")
 
     def _on_progress(self, fraction, message):
@@ -553,7 +567,7 @@ class TrajectoryPage(QWidget):
         self.altitude_plot.addLegend(offset=(14, 14))
         distance_km = np.r_[0, np.cumsum(np.hypot(np.diff(t["N"]), np.diff(t["E"])))] / 1000.0
         if "alt" in t:
-            self.altitude_plot.plot(distance_km[::step], t["alt"][::step], pen=pg.mkPen(PALETTE["blue"], width=1.4), name="Reconstructed")
+            self.altitude_plot.plot(distance_km, t["alt"], pen=pg.mkPen(PALETTE["blue"], width=1.4), name="Reconstructed")
         self.altitude_plot.enableAutoRange()
         self.length_metric.value_label.setText(f"{d['length_m'] / 1000:.2f} km")
         self.markers_metric.value_label.setText(str(d["n_markers"]))
@@ -1028,10 +1042,19 @@ class OverlayComparePage(QWidget):
         )
         self.altitude_compare_plot.setMenuEnabled(True)
         self.altitude_compare_plot.addLegend(offset=(14, 14))
+        self.altitude_residual_plot = pg.PlotWidget()
+        _configure_plot(
+            self.altitude_residual_plot,
+            "",
+            "Along-track distance (km)",
+            "Gen - target (m)",
+        )
+        self.altitude_residual_plot.setMenuEnabled(True)
         self.altitude_banner = QLabel()
         self.altitude_banner.setObjectName("OverlayMetrics")
         self.altitude_banner.hide()
-        altitude.layout().addWidget(self.altitude_compare_plot, 1)
+        altitude.layout().addWidget(self.altitude_compare_plot, 3)
+        altitude.layout().addWidget(self.altitude_residual_plot, 1)
         altitude.layout().addWidget(self.altitude_banner)
         tabs.addTab(altitude, "Altitude")
         map_panel = panel()
@@ -1263,9 +1286,31 @@ class OverlayComparePage(QWidget):
         n, e = coords
         return np.r_[0, np.cumsum(np.hypot(np.diff(n), np.diff(e)))] / 1000.0
 
+    def _plot_altitude_with_gaps(self, distance, altitude, color, name):
+        distance = np.asarray(distance, dtype=float)
+        altitude = np.asarray(altitude, dtype=float)
+        if len(distance) < 2:
+            self.altitude_compare_plot.plot(distance, altitude, pen=pg.mkPen(color, width=1.5), name=name)
+            return
+        step_m = np.diff(distance) * 1000.0
+        breaks = list(np.where(step_m > 50.0)[0]) + [len(distance) - 1]
+        start = 0
+        first = True
+        for stop in breaks:
+            if stop + 1 > start:
+                self.altitude_compare_plot.plot(
+                    distance[start : stop + 1],
+                    altitude[start : stop + 1],
+                    pen=pg.mkPen(color, width=1.5),
+                    name=name if first else None,
+                )
+                first = False
+            start = stop + 1
+
     def _draw_altitude_comparison(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne):
         self.altitude_compare_plot.clear()
         self.altitude_compare_plot.addLegend(offset=(14, 14))
+        self.altitude_residual_plot.clear()
         self.altitude_banner.hide()
         plotted = False
         gen_distance = tgt_distance = None
@@ -1280,14 +1325,10 @@ class OverlayComparePage(QWidget):
             plotted = True
         if need_target and target_data is not None and target_data.get("alt") is not None:
             tgt_distance = self._distance_km(target_ne)
-            self.altitude_compare_plot.plot(
-                tgt_distance,
-                target_data["alt"],
-                pen=pg.mkPen(self.TARGET_COLOR, width=1.5),
-                name="Target altitude",
-            )
+            self._plot_altitude_with_gaps(tgt_distance, target_data["alt"], self.TARGET_COLOR, "Target altitude")
             plotted = True
         metrics = None
+        residual_plotted = False
         if (
             need_generated
             and need_target
@@ -1305,6 +1346,19 @@ class OverlayComparePage(QWidget):
             if finite_target.sum() >= 2 and finite_generated.any():
                 interp = np.interp(gen_distance[finite_generated], tgt_distance[finite_target], tgt_alt[finite_target])
                 residual = gen_alt[finite_generated] - interp
+                self.altitude_residual_plot.plot(
+                    gen_distance[finite_generated],
+                    residual,
+                    pen=pg.mkPen("#d64b40", width=1.1),
+                )
+                self.altitude_residual_plot.addLine(y=0, pen=pg.mkPen("#172230", width=0.8))
+                self.altitude_residual_plot.setTitle(
+                    f"Residual RMS {np.sqrt(np.mean(residual ** 2)):.2f} m",
+                    color=PALETTE["ink"],
+                    size="10pt",
+                )
+                self.altitude_residual_plot.enableAutoRange()
+                residual_plotted = True
                 metrics = {
                     "rms": float(np.sqrt(np.mean(residual ** 2))),
                     "max_abs": float(np.max(np.abs(residual))),
@@ -1328,6 +1382,13 @@ class OverlayComparePage(QWidget):
         else:
             self.altitude_compare_plot.setTitle("Altitude comparison", color=PALETTE["ink"], size="11pt")
             self.altitude_compare_plot.enableAutoRange()
+        if not residual_plotted:
+            self.altitude_residual_plot.setTitle(
+                "Vertical target comparison unavailable or intentionally omitted",
+                color=PALETTE["muted"],
+                size="10pt",
+            )
+            self.altitude_residual_plot.addLine(y=0, pen=pg.mkPen("#172230", width=0.8))
         return metrics
 
     def _write_description(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne, metrics, altitude_metrics=None):
@@ -1428,6 +1489,7 @@ class OverlayComparePage(QWidget):
     def reset_plot_view(self):
         self.plot_widget.enableAutoRange()
         self.altitude_compare_plot.enableAutoRange()
+        self.altitude_residual_plot.enableAutoRange()
         self.window.statusBar().showMessage("Comparison view reset", 3000)
 
 
