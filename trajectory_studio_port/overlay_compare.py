@@ -30,34 +30,50 @@ def _match_latlon_columns(columns, path="<csv>"):
     return lat, lon
 
 
+def _match_alt_column(columns):
+    names = list(columns)
+    norm = {_norm(c): c for c in names}
+    alt_keys = ["altitudem", "altitude", "heightm", "height", "alt"]
+    alt = next((norm[k] for k in alt_keys if k in norm), None)
+    if alt is None:
+        alt = next((c for c in names if "altitude" in _norm(c)), None)
+    return alt
+
+
 def load_latlon(path, progress_cb=None):
     progress = progress_cb or (lambda _m: None)
     header = pd.read_csv(path, nrows=0)
     lat_col, lon_col = _match_latlon_columns(header.columns, path)
+    alt_col = _match_alt_column(header.columns)
+    usecols = [lat_col, lon_col] + ([alt_col] if alt_col else [])
     chunks = []
     total = 0
-    for chunk in pd.read_csv(path, usecols=[lat_col, lon_col], chunksize=400000):
+    for chunk in pd.read_csv(path, usecols=usecols, chunksize=400000):
         total += len(chunk)
         progress(f"Reading {os.path.basename(path)}... ({total:,} rows)")
         lat = pd.to_numeric(chunk[lat_col], errors="coerce").to_numpy(float)
         lon = pd.to_numeric(chunk[lon_col], errors="coerce").to_numpy(float)
+        alt = (
+            pd.to_numeric(chunk[alt_col], errors="coerce").to_numpy(float)
+            if alt_col
+            else np.full(len(chunk), np.nan, dtype=float)
+        )
         mask = np.isfinite(lat) & np.isfinite(lon)
         if mask.any():
-            chunks.append(np.column_stack([lat[mask], lon[mask]]))
+            chunks.append(np.column_stack([lat[mask], lon[mask], alt[mask]]))
     if not chunks:
         raise ValueError(f"{os.path.basename(path)} has no valid latitude/longitude rows")
     arr = np.vstack(chunks)
     if len(arr) < 2:
         raise ValueError(f"{os.path.basename(path)} needs at least 2 valid points")
-    if len(arr) > 20000:
-        idx = np.unique(np.linspace(0, len(arr) - 1, 20000).astype(int))
-        arr = arr[idx]
     return {
         "lat": arr[:, 0],
         "lon": arr[:, 1],
+        "alt": arr[:, 2] if alt_col else None,
         "name": os.path.basename(path),
         "latcol": lat_col,
         "loncol": lon_col,
+        "altcol": alt_col,
     }
 
 
