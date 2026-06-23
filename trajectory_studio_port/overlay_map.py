@@ -77,12 +77,6 @@ def render_overlay_map(
     for data, color, label in paths:
         lat = np.asarray(data["lat"], dtype=float)
         lon = np.asarray(data["lon"], dtype=float)
-        if lat.size > 5000:
-            step = int(np.ceil(lat.size / 5000))
-            idx = np.arange(0, lat.size, step)
-            if idx[-1] != lat.size - 1:
-                idx = np.append(idx, lat.size - 1)
-            lat, lon = lat[idx], lon[idx]
 
         coords = list(zip(lat.tolist(), lon.tolist()))
         folium.PolyLine(coords, color=color, weight=3, opacity=0.9, tooltip=label).add_to(fmap)

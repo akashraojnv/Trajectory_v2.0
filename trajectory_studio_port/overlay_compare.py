@@ -66,9 +66,6 @@ def load_latlon(path, progress_cb=None):
     arr = np.vstack(chunks)
     if len(arr) < 2:
         raise ValueError(f"{os.path.basename(path)} needs at least 2 valid points")
-    if len(arr) > 20000:
-        idx = np.unique(np.linspace(0, len(arr) - 1, 20000).astype(int))
-        arr = arr[idx]
     return {
         "lat": arr[:, 0],
         "lon": arr[:, 1],
