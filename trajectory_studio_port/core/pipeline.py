@@ -18,8 +18,10 @@ class Config:
     forward_axis: str = "+X"
     refine_heading: bool = False
     leveling_tau: float = 600.0
-    output_spacing_m: float = 1.0
+    output_spacing_m: float | None = 1.0
     heading_refinement: str = "marker-smooth"
+    output_dir: str | None = None
+    target_path: str | None = None
 
 
 def _config_value(config, key, default=None):
@@ -60,19 +62,42 @@ def _attitude_placeholder(t, out):
     }
 
 
+def _common_wheel_diameter(values):
+    vals = [float(v) for v in (values or []) if v is not None]
+    if not vals:
+        return 0.1266
+    if len(vals) > 1 and not np.allclose(vals, vals[0], rtol=0.0, atol=1e-9):
+        return float(np.median(vals))
+    return float(vals[0])
+
+
+def _common_counts_per_rev(values):
+    vals = [float(v) for v in (values or []) if v is not None]
+    positives = [v for v in vals if v > 0]
+    if not positives:
+        return "auto"
+    if len(positives) > 1 and not np.allclose(positives, positives[0], rtol=0.0, atol=1e-9):
+        return float(np.median(positives))
+    return float(positives[0])
+
+
 def run(config, progress_cb=None):
     progress = progress_cb or (lambda _f, _m: None)
     progress(0.0, "Loading magnetic markers...")
     input_dir, tmp = _make_input_folder(config)
-    wheel_diams = list(_config_value(config, "wheel_diameters_m") or [0.125])
-    counts = list(_config_value(config, "counts_per_rev") or [4.0])
-    wheel_diam = float(np.median(wheel_diams))
-    counts_per_rev = float(np.median(counts))
+    wheel_diams = list(_config_value(config, "wheel_diameters_m") or [0.1266])
+    counts = list(_config_value(config, "counts_per_rev") or [0.0])
+    wheel_diam = _common_wheel_diameter(wheel_diams)
+    counts_per_rev = _common_counts_per_rev(counts)
     heading = _config_value(config, "heading_refinement", None)
     if heading is None:
         heading = "marker-smooth" if _config_value(config, "refine_heading", False) else "none"
     tau = float(_config_value(config, "leveling_tau", 600.0))
-    step_m = float(_config_value(config, "output_spacing_m", 1.0))
+    configured_step = _config_value(config, "output_spacing_m", 1.0)
+    step_m = None if configured_step is None else float(configured_step)
+    base_output_parent = os.path.dirname(os.path.abspath(_config_value(config, "markers_path"))) or input_dir
+    output_dir = _config_value(config, "output_dir", None) or os.path.join(base_output_parent, "trajectory_output")
+    target_path = _config_value(config, "target_path", None)
     log_lines = []
 
     def log(message):
@@ -91,7 +116,38 @@ def run(config, progress_cb=None):
             progress(0.88, "Reconstructing trajectory from markers...")
 
     try:
+        if len(wheel_diams) > 1 and not np.allclose(wheel_diams, wheel_diams[0], rtol=0.0, atol=1e-9):
+            log(
+                "  wheel diameter rows differ; reconstruct_trajectory.py accepts one common diameter, "
+                f"using median {wheel_diam:.4f} m"
+            )
+        positive_counts = [float(v) for v in counts if float(v) > 0]
+        if len(positive_counts) > 1 and not np.allclose(positive_counts, positive_counts[0], rtol=0.0, atol=1e-9):
+            log(
+                "  counts/rev rows differ; reconstruct_trajectory.py accepts one common CPR, "
+                f"using median {counts_per_rev:.4g}"
+            )
         out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log, heading)
+        progress(0.93, "Writing trajectory CSV outputs...")
+        os.makedirs(output_dir, exist_ok=True)
+        ned_path = os.path.join(output_dir, "trajectory_ned.csv")
+        latlon_path = os.path.join(output_dir, "trajectory_latlon.csv")
+        out.to_csv(ned_path, index=False)
+        out[["Time_s", "Latitude", "Longitude", "Altitude_m"]].to_csv(latlon_path, index=False)
+        log(f"wrote {ned_path}")
+        log(f"wrote {latlon_path}")
+        rt.structural_checks(out, meta, log)
+        metrics = None
+        if target_path:
+            dist = rt.score(out, meta, target_path, log)
+            metrics = {
+                "mean": float(dist.mean()),
+                "median": float(np.median(dist)),
+                "rms": float(np.sqrt(np.mean(dist**2))),
+                "p95": float(np.percentile(dist, 95)),
+                "maximum": float(dist.max()),
+            }
+            rt.make_plots(out, meta, target_path, output_dir, log)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -140,12 +196,23 @@ def run(config, progress_cb=None):
         "align_note": "Adapted through reconstruct_trajectory.py compatibility backend.",
         "lat0": float(meta.get("lat0", markers.lat.iloc[0])),
         "lon0": float(meta.get("lon0", markers.lon.iloc[0])),
+        "h0": float(meta.get("h0", markers.alt.iloc[0])),
+        "wheel_diameter_m": wheel_diam,
+        "counts_per_rev": counts_per_rev,
+        "output_dir": output_dir,
+        "trajectory_ned_path": ned_path,
+        "trajectory_latlon_path": latlon_path,
+        "log": log_lines,
     }
     result = {
         "trajectory": trajectory,
         "markers": marker_data,
         "attitude": _attitude_placeholder(trajectory["t"], out),
         "diagnostics": diagnostics,
+        "metrics": metrics,
+        "out": out,
+        "meta": meta,
+        "path": ned_path,
     }
     progress(1.0, "Done.")
     return result
