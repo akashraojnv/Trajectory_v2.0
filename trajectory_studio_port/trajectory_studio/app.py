@@ -955,6 +955,29 @@ class OverlayComparePage(QWidget):
         self.metrics_check = QCheckBox("Show deviation metrics")
         self.metrics_check.toggled.connect(self._on_option_changed)
         p2.layout().addWidget(self.metrics_check)
+        sample_row = QHBoxLayout()
+        sample_row.addWidget(_label("Sampling points", muted=True))
+        self.sample_points = QSpinBox()
+        self.sample_points.setRange(0, 1000000)
+        self.sample_points.setSpecialValueText("All rows")
+        self.sample_points.setValue(20000)
+        self.sample_points.setToolTip("Maximum plotted points per CSV. Set to All rows to disable sampling.")
+        self.sample_points.valueChanged.connect(self._on_option_changed)
+        sample_row.addWidget(self.sample_points)
+        sample_row.addStretch()
+        p2.layout().addLayout(sample_row)
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(_label("3D vertical scale", muted=True))
+        self.altitude_scale = QDoubleSpinBox()
+        self.altitude_scale.setRange(0.1, 100.0)
+        self.altitude_scale.setDecimals(1)
+        self.altitude_scale.setValue(10.0)
+        self.altitude_scale.setSuffix("x")
+        self.altitude_scale.setToolTip("Visual multiplier for Altitude_m in the 3D map only.")
+        self.altitude_scale.valueChanged.connect(self._on_option_changed)
+        scale_row.addWidget(self.altitude_scale)
+        scale_row.addStretch()
+        p2.layout().addLayout(scale_row)
         layout.addWidget(p2)
         p3 = panel()
         self.plot_button = QPushButton("Plot comparison")
@@ -1132,6 +1155,23 @@ class OverlayComparePage(QWidget):
             self.plot_widget.addItem(start)
             self.plot_widget.addItem(end)
 
+    def _sample_source(self, data):
+        if data is None:
+            return None
+        cap = self.sample_points.value()
+        total = len(data["lat"])
+        if cap <= 0 or total <= cap:
+            out = data.copy()
+            out["sampled_from"] = total
+            return out
+        idx = np.unique(np.linspace(0, total - 1, cap).astype(int))
+        out = data.copy()
+        out["lat"] = np.asarray(data["lat"])[idx]
+        out["lon"] = np.asarray(data["lon"])[idx]
+        out["alt"] = np.asarray(data["alt"])[idx] if data.get("alt") is not None else None
+        out["sampled_from"] = total
+        return out
+
     def plot_comparison(self):
         if not self._can_plot():
             self.overlay_status.setText("Load the CSV file(s) required by this plot mode.")
@@ -1139,16 +1179,18 @@ class OverlayComparePage(QWidget):
         mode = self._mode()
         need_generated = mode in ("both", "generated")
         need_target = mode in ("both", "target")
-        generated_ne, target_ne = to_shared_ned(self.generated, self.target)
+        generated_data = self._sample_source(self.generated)
+        target_data = self._sample_source(self.target)
+        generated_ne, target_ne = to_shared_ned(generated_data, target_data)
         degree = self.view_degree.isChecked()
         self.plot_widget.clear()
         self.plot_widget.addLegend(offset=(14, 14))
         if degree:
             lats = []
             if need_generated:
-                lats.extend(self.generated["lat"])
+                lats.extend(generated_data["lat"])
             if need_target:
-                lats.extend(self.target["lat"])
+                lats.extend(target_data["lat"])
             ratio = 1.0 / max(np.cos(np.radians(np.mean(lats))), 1e-6)
             self.plot_widget.setAspectLocked(True, ratio=ratio)
             self.plot_widget.setLabel("bottom", "Longitude (degrees)", color=PALETTE["muted"])
@@ -1158,9 +1200,9 @@ class OverlayComparePage(QWidget):
             self.plot_widget.setLabel("bottom", "East (m)", color=PALETTE["muted"])
             self.plot_widget.setLabel("left", "North (m)", color=PALETTE["muted"])
         if need_generated:
-            self._draw_path(self.generated, generated_ne, self.GENERATED_COLOR, "Generated trajectory", degree, True)
+            self._draw_path(generated_data, generated_ne, self.GENERATED_COLOR, "Generated trajectory", degree, True)
         if need_target:
-            self._draw_path(self.target, target_ne, self.TARGET_COLOR, "Target route", degree, not need_generated)
+            self._draw_path(target_data, target_ne, self.TARGET_COLOR, "Target route", degree, not need_generated)
         title = {"generated": "Generated trajectory", "target": "Target route", "both": "Generated trajectory vs target route"}[mode]
         self.plot_widget.setTitle(title, color=PALETTE["ink"], size="11pt")
         self.plot_widget.enableAutoRange()
@@ -1180,8 +1222,8 @@ class OverlayComparePage(QWidget):
             self.metrics_banner.show()
         else:
             self.metrics_banner.hide()
-        altitude_metrics = self._draw_altitude_comparison(need_generated, need_target, generated_ne, target_ne)
-        self._write_description(need_generated, need_target, generated_ne, target_ne, metrics, altitude_metrics)
+        altitude_metrics = self._draw_altitude_comparison(need_generated, need_target, generated_data, target_data, generated_ne, target_ne)
+        self._write_description(need_generated, need_target, generated_data, target_data, generated_ne, target_ne, metrics, altitude_metrics)
         self.plotted = True
         self.save_button.setEnabled(True)
         self.overlay_status.setText("Comparison plotted.")
@@ -1189,7 +1231,7 @@ class OverlayComparePage(QWidget):
         fade_in(self.plot_widget, enabled=self.window.motion_enabled)
         if self.map_view is not None:
             try:
-                path = render_overlay_map(self.generated, self.target, need_generated, need_target, self.GENERATED_COLOR, self.TARGET_COLOR, self._map_html_path)
+                path = render_overlay_map(generated_data, target_data, need_generated, need_target, self.GENERATED_COLOR, self.TARGET_COLOR, self._map_html_path)
                 if path is None:
                     self.map_view.setHtml(placeholder_html())
                 else:
@@ -1200,13 +1242,14 @@ class OverlayComparePage(QWidget):
         if self.map3d_view is not None:
             try:
                 path = render_3d_overlay_map(
-                    self.generated,
-                    self.target,
+                    generated_data,
+                    target_data,
                     need_generated,
                     need_target,
                     self.GENERATED_COLOR,
                     self.TARGET_COLOR,
                     self._map3d_html_path,
+                    self.altitude_scale.value(),
                 )
                 if path is None:
                     self.map3d_view.setHtml(placeholder_3d_html())
@@ -1220,26 +1263,26 @@ class OverlayComparePage(QWidget):
         n, e = coords
         return np.r_[0, np.cumsum(np.hypot(np.diff(n), np.diff(e)))] / 1000.0
 
-    def _draw_altitude_comparison(self, need_generated, need_target, generated_ne, target_ne):
+    def _draw_altitude_comparison(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne):
         self.altitude_compare_plot.clear()
         self.altitude_compare_plot.addLegend(offset=(14, 14))
         self.altitude_banner.hide()
         plotted = False
         gen_distance = tgt_distance = None
-        if need_generated and self.generated is not None and self.generated.get("alt") is not None:
+        if need_generated and generated_data is not None and generated_data.get("alt") is not None:
             gen_distance = self._distance_km(generated_ne)
             self.altitude_compare_plot.plot(
                 gen_distance,
-                self.generated["alt"],
+                generated_data["alt"],
                 pen=pg.mkPen(self.GENERATED_COLOR, width=1.5),
                 name="Generated altitude",
             )
             plotted = True
-        if need_target and self.target is not None and self.target.get("alt") is not None:
+        if need_target and target_data is not None and target_data.get("alt") is not None:
             tgt_distance = self._distance_km(target_ne)
             self.altitude_compare_plot.plot(
                 tgt_distance,
-                self.target["alt"],
+                target_data["alt"],
                 pen=pg.mkPen(self.TARGET_COLOR, width=1.5),
                 name="Target altitude",
             )
@@ -1248,15 +1291,15 @@ class OverlayComparePage(QWidget):
         if (
             need_generated
             and need_target
-            and self.generated is not None
-            and self.target is not None
-            and self.generated.get("alt") is not None
-            and self.target.get("alt") is not None
+            and generated_data is not None
+            and target_data is not None
+            and generated_data.get("alt") is not None
+            and target_data.get("alt") is not None
             and gen_distance is not None
             and tgt_distance is not None
         ):
-            gen_alt = np.asarray(self.generated["alt"], dtype=float)
-            tgt_alt = np.asarray(self.target["alt"], dtype=float)
+            gen_alt = np.asarray(generated_data["alt"], dtype=float)
+            tgt_alt = np.asarray(target_data["alt"], dtype=float)
             finite_target = np.isfinite(tgt_distance) & np.isfinite(tgt_alt)
             finite_generated = np.isfinite(gen_distance) & np.isfinite(gen_alt)
             if finite_target.sum() >= 2 and finite_generated.any():
@@ -1287,20 +1330,24 @@ class OverlayComparePage(QWidget):
             self.altitude_compare_plot.enableAutoRange()
         return metrics
 
-    def _write_description(self, need_generated, need_target, generated_ne, target_ne, metrics, altitude_metrics=None):
+    def _write_description(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne, metrics, altitude_metrics=None):
         lines = ["PATHS"]
         for name, data, coords in (
-            ("Generated trajectory", self.generated, generated_ne),
-            ("Target route", self.target, target_ne),
+            ("Generated trajectory", generated_data, generated_ne),
+            ("Target route", target_data, target_ne),
         ):
             if data is None or (name.startswith("Generated") and not need_generated) or (name.startswith("Target") and not need_target):
                 continue
             length = _polyline_length(coords[0], coords[1]) / 1000.0
+            sampled_from = data.get("sampled_from", len(data["lat"]))
+            point_text = f"{len(data['lat']):,}"
+            if sampled_from != len(data["lat"]):
+                point_text += f" displayed from {sampled_from:,}"
             lines.extend(
                 [
                     name,
                     f"  File: {data['name']}",
-                    f"  Points: {len(data['lat']):,}",
+                    f"  Points: {point_text}",
                     f"  Length: {length:.2f} km",
                     f"  Altitude: {'available' if data.get('alt') is not None else 'not available'}",
                     f"  Start: {data['lat'][0]:.6f}, {data['lon'][0]:.6f}",
