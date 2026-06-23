@@ -1,0 +1,1318 @@
+import glob
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import pyqtgraph as pg
+from PyQt6.QtCore import QThread, Qt, QUrl
+from PyQt6.QtGui import QAction, QPainter, QPageSize, QPdfWriter
+from PyQt6.QtSvg import QSvgGenerator
+from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from trajectory_studio_port.core import io_loaders as io
+from trajectory_studio_port.core.pipeline import Config
+from trajectory_studio_port.hex_to_odometer import parse_triplet
+from trajectory_studio_port.overlay_compare import _polyline_length, cross_track, to_shared_ned
+from trajectory_studio_port.overlay_map import (
+    MAP_AVAILABLE,
+    configure_web_view,
+    missing_map_dependency_text,
+    placeholder_html,
+    render_overlay_map,
+)
+from trajectory_studio_port.trajectory_studio.theme import PALETTE
+from trajectory_studio_port.trajectory_studio.widgets import (
+    _label,
+    fade_in,
+    metric,
+    panel,
+    path_row,
+    section_heading,
+    set_status_dot,
+    status_dot,
+)
+from trajectory_studio_port.trajectory_studio.workers import (
+    ConverterWorker,
+    OverlayLoadWorker,
+    TrajectoryWorker,
+)
+
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+except ImportError:
+    QWebEngineView = None
+
+
+def _configure_plot(plot, title="", x_label="", y_label=""):
+    plot.setBackground(PALETTE["surface"])
+    plot.showGrid(x=True, y=True, alpha=0.16)
+    plot.setTitle(title, color=PALETTE["ink"], size="11pt")
+    plot.setLabel("bottom", x_label, color=PALETTE["muted"])
+    plot.setLabel("left", y_label, color=PALETTE["muted"])
+    for axis_name in ("bottom", "left"):
+        axis = plot.getAxis(axis_name)
+        axis.setPen(PALETTE["line"])
+        axis.setTextPen(PALETTE["muted"])
+
+
+class ExportDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Export trajectory")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        layout.addLayout(
+            section_heading(
+                "Coordinate format",
+                "The exported path is sampled at approximately one point per metre.",
+            )
+        )
+        self.combo = QComboBox()
+        self.combo.addItem("Latitude / Longitude", "latlong")
+        self.combo.addItem("North / East (NED)", "ned")
+        self.combo.addItem("Both coordinate systems", "both")
+        layout.addWidget(self.combo)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def mode(self):
+        return self.combo.currentData()
+
+
+class TrajectoryPage(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.detection = {"imu": None, "odometers": [], "markers": None}
+        self.result = None
+        self.thread = None
+        self.worker = None
+        self.wheel_rows = []
+        self._build()
+        self._rebuild_wheel_rows()
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 22)
+        root.setSpacing(16)
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("Trajectory reconstruction")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("Turn synchronized sensor runs into an anchored horizontal path.")
+        subtitle.setObjectName("PageSubtitle")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header.addLayout(title_box)
+        header.addStretch()
+        self.reset_button = QPushButton("Reset views")
+        self.reset_button.setToolTip("Fit the trajectory and attitude plots to their full data extents.")
+        self.reset_button.clicked.connect(self.reset_plot_views)
+        self.att_export = QPushButton("Export attitude")
+        self.att_export.setEnabled(False)
+        self.att_export.clicked.connect(self.export_attitude)
+        self.traj_export = QPushButton("Export trajectory")
+        self.traj_export.setObjectName("AccentButton")
+        self.traj_export.setEnabled(False)
+        self.traj_export.clicked.connect(self.export_trajectory)
+        header.addWidget(self.reset_button)
+        header.addWidget(self.att_export)
+        header.addWidget(self.traj_export)
+        root.addLayout(header)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_controls())
+        splitter.addWidget(self._build_workspace())
+        splitter.setSizes([390, 850])
+        root.addWidget(splitter, 1)
+
+    def _build_controls(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setMinimumWidth(350)
+        scroll.setMaximumWidth(470)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 10, 0)
+        layout.setSpacing(12)
+
+        p1 = panel()
+        p1.layout().addLayout(section_heading("1 - Input run", "Choose a folder containing one IMU CSV, one or more odometers, and marker fixes."))
+        row = QHBoxLayout()
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setReadOnly(True)
+        self.folder_edit.setPlaceholderText("No input folder selected")
+        pick = QPushButton("Select folder")
+        pick.setObjectName("PrimaryButton")
+        pick.clicked.connect(self.select_folder)
+        row.addWidget(self.folder_edit, 1)
+        row.addWidget(pick)
+        p1.layout().addLayout(row)
+        self.imu_status = status_dot("IMU not detected")
+        self.odo_status = status_dot("Odometers not detected")
+        self.marker_status = status_dot("Markers not detected")
+        for w in (self.imu_status, self.odo_status, self.marker_status):
+            p1.layout().addWidget(w)
+        layout.addWidget(p1)
+
+        p2 = panel()
+        p2.layout().addLayout(section_heading("2 - Run configuration", "Defaults suit the current processing pipeline and can be adjusted per run."))
+        form = QFormLayout()
+        form.setSpacing(9)
+        self.latitude = QDoubleSpinBox()
+        self.latitude.setRange(-90, 90)
+        self.latitude.setDecimals(7)
+        self.latitude.setSpecialValueText("Auto")
+        self.latitude.setValue(-90)
+        self.forward_axis = QComboBox()
+        self.forward_axis.addItems(["+X", "+Y", "-X", "-Y"])
+        self.refine = QCheckBox("Refine heading with continuity smoother")
+        self.refine.setToolTip("Uses SciPy for a smoother marker-to-marker heading correction.")
+        form.addRow("Launcher latitude", self.latitude)
+        form.addRow("IMU forward axis", self.forward_axis)
+        form.addRow("", self.refine)
+        p2.layout().addLayout(form)
+        layout.addWidget(p2)
+
+        p3 = panel()
+        p3.layout().addLayout(section_heading("3 - Wheel calibration", "Set the number of wheels, then calibrate each wheel independently."))
+        count_row = QHBoxLayout()
+        count_row.addWidget(QLabel("Number of wheels"))
+        self.wheel_count = QSpinBox()
+        self.wheel_count.setRange(1, 32)
+        self.wheel_count.setValue(1)
+        self.wheel_count.setToolTip("This must match the number of odometer files detected in the input folder.")
+        self.wheel_count.valueChanged.connect(self._rebuild_wheel_rows)
+        count_row.addWidget(self.wheel_count)
+        count_row.addStretch()
+        p3.layout().addLayout(count_row)
+        header_grid = QGridLayout()
+        header_grid.setContentsMargins(4, 0, 15, 0)
+        header_grid.setHorizontalSpacing(6)
+        for i, (txt, width) in enumerate([("Wheel / odometer", 112), ("Diameter (mm)", 96), ("Counts / rev", 96)]):
+            lab = QLabel(txt)
+            lab.setStyleSheet("color: #172230; background: transparent; font-size: 9pt; font-weight: 700;")
+            if i == 0:
+                lab.setMinimumWidth(width)
+                lab.setMaximumWidth(145)
+            else:
+                lab.setFixedWidth(width)
+            header_grid.addWidget(lab, 0, i)
+        p3.layout().addLayout(header_grid)
+        self.wheel_scroll = QScrollArea()
+        self.wheel_scroll.setObjectName("WheelRowsScroll")
+        self.wheel_scroll.setWidgetResizable(True)
+        self.wheel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.wheel_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.wheel_scroll.setMinimumHeight(155)
+        self.wheel_scroll.setMaximumHeight(290)
+        self.wheel_host = QWidget()
+        self.wheel_host.setObjectName("WheelRowsHost")
+        self.wheel_host.setAutoFillBackground(True)
+        self.wheel_grid = QGridLayout(self.wheel_host)
+        self.wheel_grid.setSizeConstraint(QGridLayout.SizeConstraint.SetMinAndMaxSize)
+        self.wheel_grid.setContentsMargins(4, 4, 4, 4)
+        self.wheel_grid.setHorizontalSpacing(6)
+        self.wheel_grid.setVerticalSpacing(7)
+        self.wheel_scroll.setWidget(self.wheel_host)
+        p3.layout().addWidget(self.wheel_scroll)
+        self.wheel_hint = _label("Select an input folder to detect odometers.", muted=True, wrap=True)
+        p3.layout().addWidget(self.wheel_hint)
+        layout.addWidget(p3)
+
+        p4 = panel()
+        self.run_button = QPushButton("Run reconstruction")
+        self.run_button.setObjectName("PrimaryButton")
+        self.run_button.clicked.connect(self.run_reconstruction)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress_label = _label("Ready", muted=True, wrap=True)
+        p4.layout().addWidget(self.run_button)
+        p4.layout().addWidget(self.progress)
+        p4.layout().addWidget(self.progress_label)
+        layout.addWidget(p4)
+        layout.addStretch()
+        scroll.setWidget(host)
+        return scroll
+
+    def _build_workspace(self):
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        metrics_layout = QHBoxLayout()
+        self.metrics_panel = panel(metrics_layout)
+        self.length_metric = metric("Path length")
+        self.markers_metric = metric("Markers")
+        self.method_metric = metric("Method")
+        self.scale_metric = metric("Median scale")
+        for w in (self.length_metric, self.markers_metric, self.method_metric, self.scale_metric):
+            metrics_layout.addWidget(w)
+        metrics_layout.addStretch()
+        layout.addWidget(self.metrics_panel)
+
+        tabs = QTabWidget()
+        chart_panel = panel()
+        self.trajectory_plot = pg.PlotWidget()
+        _configure_plot(self.trajectory_plot, "Trajectory preview", "East (m)", "North (m)")
+        self.trajectory_plot.setAspectLocked(True)
+        self.trajectory_plot.setMenuEnabled(True)
+        self.trajectory_plot.addLegend(offset=(14, 14))
+        chart_panel.layout().addWidget(self.trajectory_plot)
+        tabs.addTab(chart_panel, "Trajectory")
+        attitude_host = QWidget()
+        attitude_layout = QVBoxLayout(attitude_host)
+        attitude_layout.setContentsMargins(0, 8, 0, 0)
+        self.attitude_plot = pg.PlotWidget()
+        _configure_plot(self.attitude_plot, "Attitude profile", "Time (s)", "Angle (degrees)")
+        self.attitude_plot.addLegend(offset=(14, 14))
+        attitude_layout.addWidget(self.attitude_plot)
+        tabs.addTab(attitude_host, "Attitude")
+        self.diagnostics = QPlainTextEdit()
+        self.diagnostics.setReadOnly(True)
+        self.diagnostics.setPlaceholderText("Alignment, origin, wheel-scale, and processing diagnostics will appear here.")
+        tabs.addTab(self.diagnostics, "Diagnostics")
+        layout.addWidget(panel(QVBoxLayout()))
+        layout.itemAt(layout.count() - 1).widget().layout().addWidget(tabs)
+        return root
+
+    def _rebuild_wheel_rows(self):
+        saved = [(d.value(), c.value()) for _, d, c in getattr(self, "wheel_rows", [])]
+        for i in reversed(range(self.wheel_grid.count())):
+            item = self.wheel_grid.takeAt(i)
+            if item.widget():
+                item.widget().deleteLater()
+        self.wheel_rows = []
+        odos = self.detection.get("odometers") or []
+        for row in range(self.wheel_count.value()):
+            name = os.path.basename(odos[row]) if row < len(odos) else f"Wheel {row + 1}"
+            label = QLabel(name)
+            label.setToolTip(name)
+            label.setMinimumWidth(112)
+            label.setMaximumWidth(145)
+            label.setStyleSheet("color: #172230; font-weight: 600;")
+            dia = QDoubleSpinBox()
+            dia.setRange(0.01, 5000.0)
+            dia.setDecimals(3)
+            dia.setFixedWidth(96)
+            dia.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            dia.setValue(saved[row][0] if row < len(saved) else 125.0)
+            dia.setToolTip("Wheel diameter in millimetres")
+            counts = QDoubleSpinBox()
+            counts.setRange(0.001, 1000000.0)
+            counts.setDecimals(3)
+            counts.setFixedWidth(96)
+            counts.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            counts.setValue(saved[row][1] if row < len(saved) else 4.0)
+            counts.setToolTip("Odometer counts per full wheel revolution")
+            self.wheel_grid.addWidget(label, row, 0)
+            self.wheel_grid.addWidget(dia, row, 1)
+            self.wheel_grid.addWidget(counts, row, 2)
+            self.wheel_rows.append((label, dia, counts))
+        for col in range(3):
+            self.wheel_grid.setColumnStretch(col, 0)
+        self.wheel_grid.setRowStretch(self.wheel_count.value(), 1)
+
+    def select_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Select trajectory input folder")
+        if not path:
+            return
+        self.folder_edit.setText(path)
+        self.detection = io.autodetect(path)
+        self._show_detection()
+        self._populate_wheels()
+        if self.detection.get("markers"):
+            try:
+                markers = io.load_markers_latlon(self.detection["markers"])
+                self.latitude.setValue(float(markers["lat"].iloc[0]) if hasattr(markers["lat"], "iloc") else float(markers["lat"][0]))
+            except Exception as exc:
+                QMessageBox.warning(self, "Marker validation", str(exc))
+
+    def _show_detection(self):
+        set_status_dot(self.imu_status, "IMU", self.detection.get("imu"))
+        set_status_dot(self.odo_status, "Odometers", self.detection.get("odometers"))
+        set_status_dot(self.marker_status, "Markers", self.detection.get("markers"))
+
+    def _populate_wheels(self):
+        odos = self.detection.get("odometers") or []
+        if not odos:
+            self.wheel_hint.setText("No odometers detected in the selected folder.")
+            self.wheel_hint.setStyleSheet(f"color: {PALETTE['red']};")
+            return
+        self.wheel_count.setValue(len(odos))
+        self._rebuild_wheel_rows()
+        self.wheel_hint.setText(f"{len(odos)} odometer(s) detected: {', '.join(os.path.basename(x) for x in odos)}")
+        self.wheel_hint.setStyleSheet(f"color: {PALETTE['muted']};")
+
+    def run_reconstruction(self):
+        missing = []
+        if not self.detection.get("imu"):
+            missing.append("IMU")
+        if not self.detection.get("odometers"):
+            missing.append("odometers")
+        if not self.detection.get("markers"):
+            missing.append("markers")
+        if missing:
+            QMessageBox.warning(self, "Missing input data", f"Required files not found: {', '.join(missing)}")
+            return
+        detected = len(self.detection["odometers"])
+        configured = self.wheel_count.value()
+        if detected != configured:
+            QMessageBox.warning(
+                self,
+                "Wheel count mismatch",
+                f"{detected} odometer file(s) were detected, but {configured} wheel row(s) are configured. Set the wheel count to match the detected odometers.",
+            )
+            return
+        latitude = None if self.latitude.value() == self.latitude.minimum() else self.latitude.value()
+        config = Config(
+            imu_path=self.detection["imu"],
+            odometer_paths=self.detection["odometers"],
+            markers_path=self.detection["markers"],
+            wheel_diameters_m=[row[1].value() / 1000.0 for row in self.wheel_rows],
+            counts_per_rev=[row[2].value() for row in self.wheel_rows],
+            latitude_deg=latitude,
+            forward_axis=self.forward_axis.currentText(),
+            refine_heading=self.refine.isChecked(),
+        )
+        self._set_running(True)
+        self.progress.setValue(0)
+        self.progress_label.setText("Preparing reconstruction...")
+        self.thread = QThread(self)
+        self.worker = TrajectoryWorker(config)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self._on_progress)
+        self.worker.finished.connect(self._on_result)
+        self.worker.failed.connect(self._on_failure)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.finished.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self.thread.deleteLater)
+        self.thread.start()
+
+    def _set_running(self, running):
+        self.run_button.setEnabled(not running)
+        self.folder_edit.setEnabled(not running)
+        self.wheel_count.setEnabled(not running)
+        self.wheel_scroll.setEnabled(not running)
+        self.run_button.setText("Reconstructing..." if running else "Run reconstruction")
+
+    def _on_progress(self, fraction, message):
+        self.progress.setValue(max(0, min(int(fraction * 1000), 1000)))
+        self.progress_label.setText(message)
+        self.window.statusBar().showMessage(message)
+
+    def _on_result(self, result):
+        self.result = result
+        self._set_running(False)
+        self.progress.setValue(1000)
+        self.progress_label.setText("Reconstruction complete")
+        self.traj_export.setEnabled(True)
+        self.att_export.setEnabled(bool(result.get("attitude")))
+        self._render_result()
+        self.window.statusBar().showMessage("Reconstruction complete", 5000)
+        fade_in(self.metrics_panel, enabled=self.window.motion_enabled)
+
+    def _on_failure(self, details):
+        self._set_running(False)
+        self.progress.setValue(0)
+        self.progress_label.setText("Reconstruction failed")
+        self.window.statusBar().showMessage("Reconstruction failed", 5000)
+        QMessageBox.critical(self, "Reconstruction failed", details)
+
+    def _render_result(self):
+        r = self.result
+        t = r["trajectory"]
+        m = r["markers"]
+        d = r["diagnostics"]
+        self.trajectory_plot.clear()
+        self.trajectory_plot.addLegend(offset=(14, 14))
+        step = max(1, len(t["N"]) // 12000)
+        self.trajectory_plot.plot(t["E"][::step], t["N"][::step], pen=pg.mkPen(PALETTE["navy"], width=2), name="Reconstructed path")
+        scatter = pg.ScatterPlotItem(
+            x=m["E"],
+            y=m["N"],
+            symbol="t1",
+            size=11,
+            brush=PALETTE["amber"],
+            pen=pg.mkPen(PALETTE["surface"], width=1),
+            name="Magnetic markers",
+        )
+        self.trajectory_plot.addItem(scatter)
+        self.trajectory_plot.enableAutoRange()
+        self.attitude_plot.clear()
+        self.attitude_plot.addLegend(offset=(14, 14))
+        att = r.get("attitude")
+        if att:
+            att_step = max(1, len(att["t"]) // 14000)
+            x = att["t"][::att_step]
+            for key, color, label in (
+                ("roll", PALETTE["blue"], "Roll"),
+                ("pitch", PALETTE["green"], "Pitch"),
+                ("yaw", PALETTE["amber"], "Yaw"),
+            ):
+                self.attitude_plot.plot(x, np.degrees(att[key][::att_step]), pen=pg.mkPen(color, width=1.4), name=label)
+        self.length_metric.value_label.setText(f"{d['length_m'] / 1000:.2f} km")
+        self.markers_metric.value_label.setText(str(d["n_markers"]))
+        self.method_metric.value_label.setText("Smoother" if d.get("method") == "smoother" else "Rigid")
+        self.scale_metric.value_label.setText(f"{d['scale_med']:.4f}")
+        bias = ", ".join(f"{v:.3f}" for v in d.get("gyro_bias_dph", []))
+        self.diagnostics.setPlainText(
+            "ALIGNMENT\n"
+            f"Status             {'confirmed' if d.get('align_ok') else 'review required'}\n"
+            f"Window             {d['align_window'][0]:.1f} - {d['align_window'][1]:.1f} s\n"
+            f"Roll / pitch       {d['roll_deg']:.3f} deg / {d['pitch_deg']:.3f} deg\n"
+            f"Gyro bias          [{bias}] deg/hour\n"
+            f"Note               {d.get('align_note') or 'No alignment warnings.'}\n\n"
+            "RECONSTRUCTION\n"
+            f"Method             {d.get('method') or 'rigid'}\n"
+            f"Path length        {d['length_m'] / 1000:.3f} km\n"
+            f"Marker count       {d['n_markers']}\n"
+            f"Scale min / med / max  {d['scale_min']:.4f} / {d['scale_med']:.4f} / {d['scale_max']:.4f}\n\n"
+            "ORIGIN\n"
+            f"Latitude           {d['lat0']:.7f}\n"
+            f"Longitude          {d['lon0']:.7f}\n"
+        )
+
+    def reset_plot_views(self):
+        self.trajectory_plot.enableAutoRange()
+        self.attitude_plot.enableAutoRange()
+        self.window.statusBar().showMessage("Plot views reset", 3000)
+
+    def export_trajectory(self):
+        if not self.result:
+            return
+        dialog = ExportDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save trajectory CSV", "trajectory.csv", "CSV files (*.csv)")
+        if not path:
+            return
+        t = self.result["trajectory"]
+        north, east = np.asarray(t["N"]), np.asarray(t["E"])
+        distance = np.r_[0, np.cumsum(np.hypot(np.diff(north), np.diff(east)))]
+        idx = np.unique(np.searchsorted(distance, np.arange(0, distance[-1], 1.0)))
+        idx = idx[idx < len(north)]
+        if not len(idx):
+            idx = np.arange(len(north))
+        data = {"Time_s": np.asarray(t["t"])[idx]}
+        mode = dialog.mode()
+        if mode in ("latlong", "both"):
+            data["Latitude"] = np.asarray(t["lat"])[idx]
+            data["Longitude"] = np.asarray(t["lon"])[idx]
+        if mode in ("ned", "both"):
+            data["North_m"] = north[idx]
+            data["East_m"] = east[idx]
+        pd.DataFrame(data).to_csv(path, index=False)
+        self.window.statusBar().showMessage(f"Saved {len(idx):,} points", 5000)
+
+    def export_attitude(self):
+        if not self.result or not self.result.get("attitude"):
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save attitude CSV", "attitude.csv", "CSV files (*.csv)")
+        if not path:
+            return
+        a = self.result["attitude"]
+        t = np.asarray(a["t"])
+        idx = np.unique(np.searchsorted(t, np.arange(t[0], t[-1], 1.0)))
+        idx = idx[idx < len(t)]
+        if not len(idx):
+            idx = np.arange(len(t))
+        pd.DataFrame(
+            {
+                "Time_s": t[idx],
+                "roll_deg": np.degrees(a["roll"][idx]),
+                "pitch_gyro_deg": np.degrees(a["pitch_gyro"][idx]),
+                "pitch_deg": np.degrees(a["pitch"][idx]),
+                "grade_survey_deg": np.degrees(a["grade_survey"][idx]),
+                "yaw_deg": np.degrees(a["yaw"][idx]) % 360.0,
+            }
+        ).to_csv(path, index=False)
+        self.window.statusBar().showMessage(f"Saved {len(idx):,} attitude rows", 5000)
+
+
+class ConverterPage(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.thread = None
+        self.worker = None
+        self.output_dir = None
+        self._build()
+        self._sync_enabled()
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 22)
+        root.setSpacing(16)
+        title = QLabel("Data preparation")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("Build trajectory-ready CSV inputs from field exports and raw files.")
+        subtitle.setObjectName("PageSubtitle")
+        root.addWidget(title)
+        root.addWidget(subtitle)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._form())
+        splitter.addWidget(self._log_panel())
+        splitter.setSizes([590, 620])
+        root.addWidget(splitter, 1)
+
+    def _form(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 10, 0)
+        layout.setSpacing(12)
+        p1 = panel()
+        p1.layout().addLayout(section_heading("Outputs to build", "Select only the source types available for this run."))
+        self.odo_check = QCheckBox("Odometer CSVs from ODO HEX files")
+        self.mm_check = QCheckBox("Magnetic markers from an Excel workbook")
+        self.ins_check = QCheckBox("INS CSV from an exported CSV or INLB HEX")
+        for cb in (self.odo_check, self.mm_check, self.ins_check):
+            cb.setChecked(True)
+            cb.toggled.connect(self._sync_enabled)
+            p1.layout().addWidget(cb)
+        layout.addWidget(p1)
+        p2 = panel()
+        p2.layout().addLayout(section_heading("Source files"))
+        row, self.odo_dir = path_row("ODO HEX folder", "Folder containing ODO_*.hex", self._pick_directory)
+        p2.layout().addLayout(row)
+        row, self.marker_file = path_row("Marker workbook", "MM list workbook (.xlsx)", self._pick_excel)
+        p2.layout().addLayout(row)
+        row, self.ins_file = path_row("INS source", "ins_data.csv or INLB .hex", self._pick_ins)
+        p2.layout().addLayout(row)
+        row, self.out_dir = path_row("Output folder", "Folder for generated CSV files", self._pick_directory)
+        p2.layout().addLayout(row)
+        layout.addWidget(p2)
+        cal_layout = QVBoxLayout()
+        self.calibration_panel = panel(cal_layout)
+        cal_layout.addLayout(section_heading("Odometer calibration", "Use a single diameter for all wheels or enter three comma-separated values."))
+        form = QFormLayout()
+        self.diameter_edit = QLineEdit("126.6")
+        self.diameter_edit.setPlaceholderText("126.6 or 126.6, 126.6, 126.6")
+        self.magnets_edit = QLineEdit("8, 8, 8")
+        self.sample_rate = QDoubleSpinBox()
+        self.sample_rate.setRange(1, 100000)
+        self.sample_rate.setDecimals(2)
+        self.sample_rate.setValue(2000)
+        self.sample_rate.setSuffix(" Hz")
+        form.addRow("Wheel diameter", self.diameter_edit)
+        form.addRow("Magnets per wheel", self.magnets_edit)
+        form.addRow("Sample rate", self.sample_rate)
+        cal_layout.addLayout(form)
+        layout.addWidget(self.calibration_panel)
+        p4 = panel()
+        row = QHBoxLayout()
+        self.build_button = QPushButton("Build input dataset")
+        self.build_button.setObjectName("PrimaryButton")
+        self.build_button.clicked.connect(self.run_conversion)
+        self.open_button = QPushButton("Open output folder")
+        self.open_button.setEnabled(False)
+        self.open_button.clicked.connect(self.open_output)
+        row.addWidget(self.build_button)
+        row.addWidget(self.open_button)
+        row.addStretch()
+        self.status_label = _label("Ready", muted=True, wrap=True)
+        p4.layout().addLayout(row)
+        p4.layout().addWidget(self.status_label)
+        layout.addWidget(p4)
+        layout.addStretch()
+        scroll.setWidget(host)
+        return scroll
+
+    def _log_panel(self):
+        p = panel()
+        p.layout().addLayout(section_heading("Processing log", "Conversion details and generated filenames are recorded here."))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setPlaceholderText("The conversion log will appear here.")
+        p.layout().addWidget(self.log, 1)
+        return p
+
+    def _pick_directory(self, edit):
+        path = QFileDialog.getExistingDirectory(self, "Select folder")
+        if not path:
+            return
+        edit.setText(path)
+        if edit is self.odo_dir and not self.out_dir.text().strip():
+            self.out_dir.setText(os.path.join(os.path.dirname(path.rstrip("/\\")) or path, "app_input"))
+            cands = glob.glob(os.path.join(path, "*[mM][mM]*.xls*"))
+            if cands and not self.marker_file.text().strip():
+                self.marker_file.setText(cands[0])
+
+    def _pick_excel(self, edit):
+        path, _ = QFileDialog.getOpenFileName(self, "Select marker workbook", "", "Excel workbooks (*.xlsx *.xls)")
+        if path:
+            edit.setText(path)
+
+    def _pick_ins(self, edit):
+        path, _ = QFileDialog.getOpenFileName(self, "Select INS source", "", "INS source (*.csv *.hex);;All files (*)")
+        if path:
+            edit.setText(path)
+
+    def _sync_enabled(self):
+        self.odo_dir.setEnabled(self.odo_check.isChecked())
+        self.marker_file.setEnabled(self.mm_check.isChecked())
+        self.ins_file.setEnabled(self.ins_check.isChecked())
+        self.calibration_panel.setEnabled(self.odo_check.isChecked())
+
+    def run_conversion(self):
+        steps = []
+        if self.odo_check.isChecked():
+            steps.append("odo")
+        if self.mm_check.isChecked():
+            steps.append("mm")
+        if self.ins_check.isChecked():
+            steps.append("ins")
+        if not steps:
+            QMessageBox.warning(self, "Nothing selected", "Select at least one output to build.")
+            return
+        if not self.out_dir.text().strip():
+            QMessageBox.warning(self, "Output folder", "Choose an output folder.")
+            return
+        params = {
+            "steps": steps,
+            "out_dir": self.out_dir.text().strip(),
+            "rate": self.sample_rate.value(),
+            "odo_dir": self.odo_dir.text().strip(),
+            "mm_xlsx": self.marker_file.text().strip() or None,
+            "ins_csv": None,
+            "inlb_hex": None,
+        }
+        if "odo" in steps:
+            try:
+                params["diameters_m"] = [v / 1000.0 for v in parse_triplet(self.diameter_edit.text(), "Wheel diameter")]
+                params["magnets"] = parse_triplet(self.magnets_edit.text(), "Magnets per wheel")
+            except Exception as exc:
+                QMessageBox.warning(self, "Invalid calibration", str(exc))
+                return
+        if "ins" in steps:
+            src = self.ins_file.text().strip()
+            if src.lower().endswith(".hex"):
+                params["inlb_hex"] = src
+            else:
+                params["ins_csv"] = src
+        self.output_dir = os.path.abspath(params["out_dir"])
+        self.log.clear()
+        self._set_running(True)
+        self.status_label.setText("Preparing conversion...")
+        self.thread = QThread(self)
+        self.worker = ConverterWorker(params)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.log.connect(self.log.appendPlainText)
+        self.worker.status.connect(self._on_status)
+        self.worker.finished.connect(self._on_complete)
+        self.worker.failed.connect(self._on_failure)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.finished.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self.thread.deleteLater)
+        self.thread.start()
+
+    def _set_running(self, running):
+        self.build_button.setEnabled(not running)
+        self.build_button.setText("Building dataset..." if running else "Build input dataset")
+
+    def _on_status(self, message):
+        self.status_label.setText(message)
+        self.window.statusBar().showMessage(message)
+
+    def _on_complete(self):
+        self._set_running(False)
+        self.open_button.setEnabled(True)
+        self.status_label.setText("Dataset is ready for reconstruction")
+        self.window.statusBar().showMessage("Data preparation complete", 5000)
+        fade_in(self.log, enabled=self.window.motion_enabled)
+
+    def _on_failure(self, details):
+        self._set_running(False)
+        self.status_label.setText("Conversion failed")
+        self.log.appendPlainText("\nERROR\n" + details)
+        QMessageBox.critical(self, "Conversion failed", details)
+
+    def open_output(self):
+        if self.output_dir:
+            if sys.platform.startswith("win"):
+                os.startfile(self.output_dir)
+            else:
+                import subprocess
+
+                subprocess.Popen(["xdg-open" if sys.platform.startswith("linux") else "open", self.output_dir])
+
+
+class OverlayComparePage(QWidget):
+    GENERATED_COLOR = "#B94842"
+    TARGET_COLOR = "#356E9A"
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.generated = None
+        self.target = None
+        self.load_thread = None
+        self.load_worker = None
+        self.plotted = False
+        self._map_html_path = None
+        self._build()
+        self._sync_controls()
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 22)
+        root.setSpacing(16)
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("Overlay compare")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("Compare a reconstructed trajectory with a reference or surveyed route.")
+        subtitle.setObjectName("PageSubtitle")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header.addLayout(title_box)
+        header.addStretch()
+        reset = QPushButton("Reset view")
+        reset.setToolTip("Fit the active comparison to the plot area.")
+        reset.clicked.connect(self.reset_plot_view)
+        self.save_button = QPushButton("Save comparison")
+        self.save_button.setObjectName("AccentButton")
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self.save_image)
+        header.addWidget(reset)
+        header.addWidget(self.save_button)
+        root.addLayout(header)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._controls())
+        splitter.addWidget(self._workspace())
+        splitter.setSizes([390, 850])
+        root.addWidget(splitter, 1)
+
+    def _controls(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(350)
+        scroll.setMaximumWidth(470)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 10, 0)
+        layout.setSpacing(12)
+        p1 = panel()
+        p1.layout().addLayout(section_heading("Comparison sources", "Both files require latitude and longitude columns. Column names are matched flexibly."))
+        self.gen_button = QPushButton("Select generated trajectory")
+        self.gen_button.setObjectName("PrimaryButton")
+        self.gen_button.clicked.connect(lambda: self.select_file("generated"))
+        self.gen_status = _label("No generated CSV selected", muted=True, wrap=True)
+        self.gen_status.setStyleSheet(f"color: {self.GENERATED_COLOR};")
+        self.tgt_button = QPushButton("Select target route")
+        self.tgt_button.clicked.connect(lambda: self.select_file("target"))
+        self.tgt_status = _label("No target CSV selected", muted=True, wrap=True)
+        self.tgt_status.setStyleSheet(f"color: {self.TARGET_COLOR};")
+        for w in (self.gen_button, self.gen_status, self.tgt_button, self.tgt_status):
+            p1.layout().addWidget(w)
+        layout.addWidget(p1)
+        p2 = panel()
+        p2.layout().addLayout(section_heading("Display configuration"))
+        p2.layout().addWidget(_label("Plot mode", muted=True))
+        self.mode_group = QButtonGroup(self)
+        for text, value, checked in (
+            ("Overlay both paths", "both", True),
+            ("Generated trajectory only", "generated", False),
+            ("Target route only", "target", False),
+        ):
+            radio = QRadioButton(text)
+            radio.setProperty("modeValue", value)
+            radio.setChecked(checked)
+            radio.toggled.connect(self._on_option_changed)
+            self.mode_group.addButton(radio)
+            p2.layout().addWidget(radio)
+        p2.layout().addWidget(_label("Coordinate view", muted=True))
+        view_row = QHBoxLayout()
+        self.view_metric = QRadioButton("Metric")
+        self.view_degree = QRadioButton("Latitude / longitude")
+        self.view_metric.setChecked(True)
+        self.view_metric.toggled.connect(self._on_option_changed)
+        self.view_degree.toggled.connect(self._on_option_changed)
+        view_row.addWidget(self.view_metric)
+        view_row.addWidget(self.view_degree)
+        view_row.addStretch()
+        p2.layout().addLayout(view_row)
+        self.metrics_check = QCheckBox("Show deviation metrics")
+        self.metrics_check.toggled.connect(self._on_option_changed)
+        p2.layout().addWidget(self.metrics_check)
+        layout.addWidget(p2)
+        p3 = panel()
+        self.plot_button = QPushButton("Plot comparison")
+        self.plot_button.setObjectName("PrimaryButton")
+        self.plot_button.clicked.connect(self.plot_comparison)
+        self.overlay_progress = QProgressBar()
+        self.overlay_progress.setRange(0, 1)
+        self.overlay_progress.setValue(0)
+        self.overlay_progress.setTextVisible(False)
+        self.overlay_status = _label("Load both CSV files to begin.", muted=True, wrap=True)
+        p3.layout().addWidget(self.plot_button)
+        p3.layout().addWidget(self.overlay_progress)
+        p3.layout().addWidget(self.overlay_status)
+        layout.addWidget(p3)
+        p4 = panel()
+        p4.layout().addLayout(section_heading("Comparison summary", "Path coverage, endpoints, and optional deviation statistics."))
+        self.summary = QPlainTextEdit()
+        self.summary.setReadOnly(True)
+        self.summary.setMinimumHeight(240)
+        self.summary.setPlaceholderText("Load the required files and plot the comparison to view its summary.")
+        p4.layout().addWidget(self.summary)
+        layout.addWidget(p4)
+        layout.addStretch()
+        scroll.setWidget(host)
+        return scroll
+
+    def _workspace(self):
+        tabs = QTabWidget()
+        chart = panel()
+        self.plot_widget = pg.PlotWidget()
+        _configure_plot(self.plot_widget, "Trajectory overlay", "East (m)", "North (m)")
+        self.plot_widget.setAspectLocked(True)
+        self.plot_widget.setMenuEnabled(True)
+        self.plot_widget.addLegend(offset=(14, 14))
+        self.metrics_banner = QLabel()
+        self.metrics_banner.setObjectName("OverlayMetrics")
+        self.metrics_banner.hide()
+        chart.layout().addWidget(self.plot_widget, 1)
+        chart.layout().addWidget(self.metrics_banner)
+        tabs.addTab(chart, "Chart")
+        map_panel = panel()
+        if MAP_AVAILABLE and QWebEngineView is not None:
+            self.map_view = QWebEngineView()
+            self.map_view.setMinimumHeight(360)
+            configure_web_view(self.map_view)
+            map_panel.layout().addWidget(self.map_view, 1)
+            self.map_view.setHtml(placeholder_html())
+        else:
+            self.map_view = None
+            hint = _label(missing_map_dependency_text(), muted=True, wrap=True)
+            hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            map_panel.layout().addWidget(hint, 1)
+        tabs.addTab(map_panel, "Map")
+        return tabs
+
+    def select_file(self, kind):
+        title = "Select generated trajectory CSV" if kind == "generated" else "Select target route CSV"
+        path, _ = QFileDialog.getOpenFileName(self, title, "", "CSV files (*.csv);;All files (*)")
+        if not path:
+            return
+        self._set_loading(True, f"Reading {os.path.basename(path)}...")
+        self.load_thread = QThread(self)
+        self.load_worker = OverlayLoadWorker(kind, path)
+        self.load_worker.moveToThread(self.load_thread)
+        self.load_thread.started.connect(self.load_worker.run)
+        self.load_worker.progress.connect(self._on_load_progress)
+        self.load_worker.finished.connect(self._on_loaded)
+        self.load_worker.failed.connect(self._on_load_failure)
+        self.load_worker.finished.connect(self.load_thread.quit)
+        self.load_worker.failed.connect(self.load_thread.quit)
+        self.load_thread.finished.connect(self.load_worker.deleteLater)
+        self.load_thread.finished.connect(self.load_thread.deleteLater)
+        self.load_thread.start()
+
+    def _mode(self):
+        btn = self.mode_group.checkedButton()
+        return btn.property("modeValue") if btn else "both"
+
+    def _can_plot(self):
+        mode = self._mode()
+        if mode == "generated":
+            return self.generated is not None
+        if mode == "target":
+            return self.target is not None
+        return self.generated is not None and self.target is not None
+
+    def _sync_controls(self):
+        mode = self._mode()
+        self.metrics_check.setEnabled(mode == "both")
+        if mode != "both":
+            self.metrics_check.setChecked(False)
+        self.plot_button.setEnabled(self._can_plot())
+        if not self._can_plot():
+            self.overlay_status.setText("Load the CSV file(s) required by this plot mode.")
+
+    def _on_option_changed(self):
+        self._sync_controls()
+        if self.plotted and self._can_plot():
+            self.plot_comparison()
+
+    def _set_loading(self, loading, message):
+        self.gen_button.setEnabled(not loading)
+        self.tgt_button.setEnabled(not loading)
+        self.plot_button.setEnabled((not loading) and self._can_plot())
+        self.overlay_status.setText(message)
+        if loading:
+            self.overlay_progress.setRange(0, 0)
+        else:
+            self.overlay_progress.setRange(0, 1)
+            self.overlay_progress.setValue(1 if (self.generated or self.target) else 0)
+
+    def _on_load_progress(self, message):
+        self.overlay_status.setText(message)
+        self.window.statusBar().showMessage(message)
+
+    def _on_loaded(self, kind, data):
+        text = f"{data['name']}\n{len(data['lat']):,} points - {data['latcol']} / {data['loncol']}"
+        if kind == "generated":
+            self.generated = data
+            self.gen_status.setText(text)
+        else:
+            self.target = data
+            self.tgt_status.setText(text)
+        self._set_loading(False, "Ready to plot." if self._can_plot() else "Load the required CSV.")
+        self._sync_controls()
+
+    def _on_load_failure(self, details):
+        self._set_loading(False, "Could not load CSV.")
+        QMessageBox.critical(self, "Could not load CSV", details)
+
+    def _draw_path(self, data, coordinates, color, label, degree, annotate):
+        if degree:
+            x, y = data["lon"], data["lat"]
+        else:
+            n, e = coordinates
+            x, y = e, n
+        self.plot_widget.plot(x, y, pen=pg.mkPen(color, width=2), name=label)
+        self.plot_widget.addItem(pg.ScatterPlotItem([x[0]], [y[0]], symbol="o", size=11, brush=PALETTE["surface"], pen=pg.mkPen(color, width=2)))
+        self.plot_widget.addItem(pg.ScatterPlotItem([x[-1]], [y[-1]], symbol="s", size=11, brush=PALETTE["surface"], pen=pg.mkPen(color, width=2)))
+        if annotate:
+            start = pg.TextItem("start", color=color, anchor=(0, 1))
+            start.setPos(x[0], y[0])
+            end = pg.TextItem("end", color=color, anchor=(0, 1))
+            end.setPos(x[-1], y[-1])
+            self.plot_widget.addItem(start)
+            self.plot_widget.addItem(end)
+
+    def plot_comparison(self):
+        if not self._can_plot():
+            self.overlay_status.setText("Load the CSV file(s) required by this plot mode.")
+            return
+        mode = self._mode()
+        need_generated = mode in ("both", "generated")
+        need_target = mode in ("both", "target")
+        generated_ne, target_ne = to_shared_ned(self.generated, self.target)
+        degree = self.view_degree.isChecked()
+        self.plot_widget.clear()
+        self.plot_widget.addLegend(offset=(14, 14))
+        if degree:
+            lats = []
+            if need_generated:
+                lats.extend(self.generated["lat"])
+            if need_target:
+                lats.extend(self.target["lat"])
+            ratio = 1.0 / max(np.cos(np.radians(np.mean(lats))), 1e-6)
+            self.plot_widget.setAspectLocked(True, ratio=ratio)
+            self.plot_widget.setLabel("bottom", "Longitude (degrees)", color=PALETTE["muted"])
+            self.plot_widget.setLabel("left", "Latitude (degrees)", color=PALETTE["muted"])
+        else:
+            self.plot_widget.setAspectLocked(True, ratio=1.0)
+            self.plot_widget.setLabel("bottom", "East (m)", color=PALETTE["muted"])
+            self.plot_widget.setLabel("left", "North (m)", color=PALETTE["muted"])
+        if need_generated:
+            self._draw_path(self.generated, generated_ne, self.GENERATED_COLOR, "Generated trajectory", degree, True)
+        if need_target:
+            self._draw_path(self.target, target_ne, self.TARGET_COLOR, "Target route", degree, not need_generated)
+        title = {"generated": "Generated trajectory", "target": "Target route", "both": "Generated trajectory vs target route"}[mode]
+        self.plot_widget.setTitle(title, color=PALETTE["ink"], size="11pt")
+        self.plot_widget.enableAutoRange()
+        metrics = None
+        if mode == "both" and self.metrics_check.isChecked():
+            distances = cross_track(generated_ne, target_ne)
+            metrics = {
+                "mean": float(np.mean(distances)),
+                "rms": float(np.sqrt(np.mean(distances ** 2))),
+                "max": float(np.max(distances)),
+                "start_off": float(np.hypot(generated_ne[0][0] - target_ne[0][0], generated_ne[1][0] - target_ne[1][0])),
+                "end_off": float(np.hypot(generated_ne[0][-1] - target_ne[0][-1], generated_ne[1][-1] - target_ne[1][-1])),
+                "gen_len": _polyline_length(generated_ne[0], generated_ne[1]),
+                "tgt_len": _polyline_length(target_ne[0], target_ne[1]),
+            }
+            self.metrics_banner.setText(f"Mean deviation  {metrics['mean']:.1f} m     RMS  {metrics['rms']:.1f} m     Maximum  {metrics['max']:.1f} m")
+            self.metrics_banner.show()
+        else:
+            self.metrics_banner.hide()
+        self._write_description(need_generated, need_target, generated_ne, target_ne, metrics)
+        self.plotted = True
+        self.save_button.setEnabled(True)
+        self.overlay_status.setText("Comparison plotted.")
+        self.window.statusBar().showMessage("Overlay comparison plotted", 5000)
+        fade_in(self.plot_widget, enabled=self.window.motion_enabled)
+        if self.map_view is not None:
+            try:
+                path = render_overlay_map(self.generated, self.target, need_generated, need_target, self.GENERATED_COLOR, self.TARGET_COLOR, self._map_html_path)
+                if path is None:
+                    self.map_view.setHtml(placeholder_html())
+                else:
+                    self._map_html_path = path
+                    self.map_view.load(QUrl.fromLocalFile(path))
+            except Exception:
+                self.map_view.setHtml(placeholder_html())
+
+    def _write_description(self, need_generated, need_target, generated_ne, target_ne, metrics):
+        lines = ["PATHS"]
+        for name, data, coords in (
+            ("Generated trajectory", self.generated, generated_ne),
+            ("Target route", self.target, target_ne),
+        ):
+            if data is None or (name.startswith("Generated") and not need_generated) or (name.startswith("Target") and not need_target):
+                continue
+            length = _polyline_length(coords[0], coords[1]) / 1000.0
+            lines.extend(
+                [
+                    name,
+                    f"  File: {data['name']}",
+                    f"  Points: {len(data['lat']):,}",
+                    f"  Length: {length:.2f} km",
+                    f"  Start: {data['lat'][0]:.6f}, {data['lon'][0]:.6f}",
+                    f"  End: {data['lat'][-1]:.6f}, {data['lon'][-1]:.6f}",
+                    "",
+                ]
+            )
+        lines.append("Circle = start - Square = end")
+        if metrics:
+            lines.extend(
+                [
+                    "",
+                    "DEVIATION",
+                    f"  Mean: {metrics['mean']:.2f} m",
+                    f"  RMS: {metrics['rms']:.2f} m",
+                    f"  Maximum: {metrics['max']:.2f} m",
+                    f"  Start offset: {metrics['start_off']:.2f} m",
+                    f"  End offset: {metrics['end_off']:.2f} m",
+                ]
+            )
+        self.summary.setPlainText("\n".join(lines))
+
+    def save_image(self):
+        if not self.plotted:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save overlay comparison", "trajectory_overlay.png", "PNG image (*.png);;PDF document (*.pdf);;SVG image (*.svg)")
+        if not path:
+            return
+        root, ext = os.path.splitext(path)
+        if not ext:
+            path = path + ".png"
+            ext = ".png"
+        try:
+            ext = ext.lower()
+            if ext == ".png":
+                if not self.plot_widget.grab().save(path, "PNG", 100):
+                    raise RuntimeError("Qt could not write the PNG file.")
+            elif ext == ".pdf":
+                writer = QPdfWriter(path)
+                writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+                writer.setResolution(150)
+                pix = self.plot_widget.grab()
+                painter = QPainter(writer)
+                rect = painter.viewport()
+                size = pix.size()
+                size.scale(rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                painter.setViewport(rect.x(), rect.y(), size.width(), size.height())
+                painter.setWindow(pix.rect())
+                painter.drawPixmap(0, 0, pix)
+                painter.end()
+            elif ext == ".svg":
+                gen = QSvgGenerator()
+                gen.setFileName(path)
+                gen.setSize(self.plot_widget.size())
+                gen.setViewBox(self.plot_widget.rect())
+                gen.setTitle("Trajectory overlay comparison")
+                painter = QPainter(gen)
+                self.plot_widget.render(painter)
+                painter.end()
+            else:
+                raise ValueError("Choose PNG, PDF, or SVG output.")
+            self.window.statusBar().showMessage(f"Saved comparison to {path}", 5000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+
+    def reset_plot_view(self):
+        self.plot_widget.enableAutoRange()
+        self.window.statusBar().showMessage("Comparison view reset", 3000)
+
+
+class AboutPage(QWidget):
+    def __init__(self):
+        super().__init__()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(16)
+        title = QLabel("About")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("ILI trajectory analysis built for confident engineering review.")
+        subtitle.setObjectName("PageSubtitle")
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        about_layout = QVBoxLayout()
+        about_layout.setSpacing(20)
+        about = panel(about_layout)
+        about.setObjectName("AboutPanel")
+        sections = [
+            ("A Focused Workspace for ILI Navigation Analysis", "IPIG Navigation & Trajectory Studio is a dedicated desktop environment for analysing the movement of an in-line inspection pig throughout a pipeline run. It brings data preparation, run configuration, trajectory review, visual interpretation, and structured export into a single professional workspace. The application is intended to help analysts move from complex field datasets to a clear and reviewable representation of the run."),
+            ("Operational Significance", "Trajectory information gives inspection data the spatial context required for meaningful engineering interpretation. A coherent representation of pig movement supports the correlation of inspection observations with the pipeline route, reference locations, and available field records. This improves communication between analysis, integrity, and field teams when reviewing where notable events may have occurred during a run."),
+            ("Purpose-Built for Inspection Data", "The workspace is designed around the principal information sources associated with an ILI operation, including inertial measurements, multiple odometer channels, and known reference markers. Independent wheel calibration and clear source validation help analysts configure each run appropriately. Large datasets are handled through a guided workflow that keeps attention on data quality and the resulting trajectory rather than internal processing detail."),
+            ("Clear, Evidence-Led Review", "Interactive trajectory and attitude visualisations provide an immediate view of run behaviour and make it easier to examine the relationship between the reconstructed path and available reference information. Visible processing status, configuration controls, and concise diagnostics allow analysts to identify warnings, verify assumptions, and determine where additional review may be appropriate."),
+            ("Consistent Analytical Outputs", "Analysis-ready exports support further engineering review, reporting, visualisation, and controlled integration with downstream workflows. By keeping preparation, reconstruction, review, and export within one environment, the software reduces avoidable handling steps and promotes a more consistent approach across separate inspection runs."),
+            ("Professional Use and Interpretation", "The application is an engineering analysis aid and does not replace qualified technical judgement. Results should be considered alongside source-data quality, run documentation, field records, operational context, and established integrity procedures before supporting location-sensitive or operational decisions."),
+        ]
+        for i, (head, body) in enumerate(sections):
+            box = QVBoxLayout()
+            box.setSpacing(7)
+            h = QLabel(head)
+            h.setObjectName("AboutSectionTitle")
+            b = _label(body, muted=True, wrap=True)
+            b.setObjectName("AboutBody")
+            b.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            box.addWidget(h)
+            box.addWidget(b)
+            about_layout.addLayout(box)
+            if i != len(sections) - 1:
+                div = QFrame()
+                div.setFrameShape(QFrame.Shape.HLine)
+                div.setObjectName("AboutDivider")
+                about_layout.addWidget(div)
+        layout.addWidget(about)
+        credits = panel()
+        credits.layout().setSpacing(5)
+        credits.layout().addWidget(QLabel("Developed by", objectName="SectionTitle"))
+        team = QLabel("Kinben Electronics Team")
+        team.setStyleSheet("font-weight: 600;")
+        devs = QLabel("Developers - Akash Yadav - Hardik Khatri")
+        devs.setObjectName("Muted")
+        credits.layout().addWidget(team)
+        credits.layout().addWidget(devs)
+        layout.addWidget(credits)
+        layout.addStretch()
+        scroll.setWidget(host)
+        root.addWidget(scroll)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.motion_enabled = True
+        self.nav_buttons = []
+        self.setWindowTitle("IPIG Navigation & Trajectory Studio")
+        self.resize(1440, 900)
+        self.setMinimumSize(1100, 720)
+        root = QWidget()
+        root.setObjectName("AppRoot")
+        self.setCentralWidget(root)
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        shell.addWidget(self._sidebar())
+        self.stack = QStackedWidget()
+        self.pages = [TrajectoryPage(self), ConverterPage(self), OverlayComparePage(self), AboutPage()]
+        for page in self.pages:
+            self.stack.addWidget(page)
+        shell.addWidget(self.stack, 1)
+        self.statusBar().showMessage("Ready")
+        for i, key in enumerate(("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4")):
+            action = QAction(self)
+            action.setShortcut(key)
+            action.triggered.connect(lambda _=False, idx=i: self._navigate(idx))
+            self.addAction(action)
+        self._navigate(0, animate=False)
+        from PyQt6.QtCore import QTimer
+
+        QTimer.singleShot(80, lambda: fade_in(self.stack.currentWidget(), enabled=self.motion_enabled))
+
+    def _sidebar(self):
+        side = QWidget()
+        side.setObjectName("Sidebar")
+        side.setFixedWidth(218)
+        layout = QVBoxLayout(side)
+        layout.setContentsMargins(16, 24, 16, 18)
+        layout.setSpacing(8)
+        brand = QLabel("IPIG NAVIGATION\nTRAJECTORY STUDIO")
+        brand.setObjectName("Brand")
+        brand.setWordWrap(True)
+        layout.addWidget(brand)
+        layout.addSpacing(24)
+        for i, (text, tip) in enumerate(
+            [("Reconstruction", "Ctrl+1"), ("Data preparation", "Ctrl+2"), ("Overlay compare", "Ctrl+3"), ("About", "Ctrl+4")]
+        ):
+            button = QPushButton(text)
+            button.setObjectName("NavButton")
+            button.setProperty("active", False)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _=False, idx=i: self._navigate(idx))
+            self.nav_buttons.append(button)
+            layout.addWidget(button)
+        layout.addStretch()
+        motion = QCheckBox("Interface motion")
+        motion.setChecked(True)
+        motion.setStyleSheet("color: #DCE4E8;")
+        motion.toggled.connect(self._set_motion)
+        layout.addWidget(motion)
+        version = QLabel("Desktop preview - 0.1")
+        version.setObjectName("Version")
+        layout.addWidget(version)
+        return side
+
+    def _navigate(self, index, animate=True):
+        self.stack.setCurrentIndex(index)
+        for i, button in enumerate(self.nav_buttons):
+            button.setProperty("active", i == index)
+            button.style().unpolish(button)
+            button.style().polish(button)
+        if animate:
+            fade_in(self.stack.currentWidget(), enabled=self.motion_enabled)
+
+    def _set_motion(self, enabled):
+        self.motion_enabled = enabled
+        self.statusBar().showMessage("Interface motion enabled" if enabled else "Reduced motion enabled", 3000)
