@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
 from trajectory_studio_port.core import io_loaders as io
 from trajectory_studio_port.core.pipeline import Config
 from trajectory_studio_port.hex_to_odometer import parse_triplet
+from trajectory_studio_port.overlay_3d_map import placeholder_3d_html, render_3d_overlay_map
 from trajectory_studio_port.overlay_compare import _polyline_length, cross_track, to_shared_ned
 from trajectory_studio_port.overlay_map import (
     MAP_AVAILABLE,
@@ -866,6 +867,7 @@ class OverlayComparePage(QWidget):
         self.load_worker = None
         self.plotted = False
         self._map_html_path = None
+        self._map3d_html_path = None
         self._build()
         self._sync_controls()
 
@@ -993,6 +995,22 @@ class OverlayComparePage(QWidget):
         chart.layout().addWidget(self.plot_widget, 1)
         chart.layout().addWidget(self.metrics_banner)
         tabs.addTab(chart, "Chart")
+        altitude = panel()
+        self.altitude_compare_plot = pg.PlotWidget()
+        _configure_plot(
+            self.altitude_compare_plot,
+            "Altitude comparison",
+            "Along-track distance (km)",
+            "Altitude (m)",
+        )
+        self.altitude_compare_plot.setMenuEnabled(True)
+        self.altitude_compare_plot.addLegend(offset=(14, 14))
+        self.altitude_banner = QLabel()
+        self.altitude_banner.setObjectName("OverlayMetrics")
+        self.altitude_banner.hide()
+        altitude.layout().addWidget(self.altitude_compare_plot, 1)
+        altitude.layout().addWidget(self.altitude_banner)
+        tabs.addTab(altitude, "Altitude")
         map_panel = panel()
         if MAP_AVAILABLE and QWebEngineView is not None:
             self.map_view = QWebEngineView()
@@ -1005,7 +1023,20 @@ class OverlayComparePage(QWidget):
             hint = _label(missing_map_dependency_text(), muted=True, wrap=True)
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             map_panel.layout().addWidget(hint, 1)
-        tabs.addTab(map_panel, "Map")
+        tabs.addTab(map_panel, "2D Map")
+        map3d_panel = panel()
+        if MAP_AVAILABLE and QWebEngineView is not None:
+            self.map3d_view = QWebEngineView()
+            self.map3d_view.setMinimumHeight(360)
+            configure_web_view(self.map3d_view)
+            map3d_panel.layout().addWidget(self.map3d_view, 1)
+            self.map3d_view.setHtml(placeholder_3d_html())
+        else:
+            self.map3d_view = None
+            hint = _label(missing_map_dependency_text(), muted=True, wrap=True)
+            hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            map3d_panel.layout().addWidget(hint, 1)
+        tabs.addTab(map3d_panel, "3D Map")
         return tabs
 
     def select_file(self, kind):
@@ -1069,7 +1100,8 @@ class OverlayComparePage(QWidget):
         self.window.statusBar().showMessage(message)
 
     def _on_loaded(self, kind, data):
-        text = f"{data['name']}\n{len(data['lat']):,} points - {data['latcol']} / {data['loncol']}"
+        alt_note = f" / {data['altcol']}" if data.get("altcol") else " / no altitude"
+        text = f"{data['name']}\n{len(data['lat']):,} points - {data['latcol']} / {data['loncol']}{alt_note}"
         if kind == "generated":
             self.generated = data
             self.gen_status.setText(text)
@@ -1148,7 +1180,8 @@ class OverlayComparePage(QWidget):
             self.metrics_banner.show()
         else:
             self.metrics_banner.hide()
-        self._write_description(need_generated, need_target, generated_ne, target_ne, metrics)
+        altitude_metrics = self._draw_altitude_comparison(need_generated, need_target, generated_ne, target_ne)
+        self._write_description(need_generated, need_target, generated_ne, target_ne, metrics, altitude_metrics)
         self.plotted = True
         self.save_button.setEnabled(True)
         self.overlay_status.setText("Comparison plotted.")
@@ -1164,8 +1197,97 @@ class OverlayComparePage(QWidget):
                     self.map_view.load(QUrl.fromLocalFile(path))
             except Exception:
                 self.map_view.setHtml(placeholder_html())
+        if self.map3d_view is not None:
+            try:
+                path = render_3d_overlay_map(
+                    self.generated,
+                    self.target,
+                    need_generated,
+                    need_target,
+                    self.GENERATED_COLOR,
+                    self.TARGET_COLOR,
+                    self._map3d_html_path,
+                )
+                if path is None:
+                    self.map3d_view.setHtml(placeholder_3d_html())
+                else:
+                    self._map3d_html_path = path
+                    self.map3d_view.load(QUrl.fromLocalFile(path))
+            except Exception:
+                self.map3d_view.setHtml(placeholder_3d_html())
 
-    def _write_description(self, need_generated, need_target, generated_ne, target_ne, metrics):
+    def _distance_km(self, coords):
+        n, e = coords
+        return np.r_[0, np.cumsum(np.hypot(np.diff(n), np.diff(e)))] / 1000.0
+
+    def _draw_altitude_comparison(self, need_generated, need_target, generated_ne, target_ne):
+        self.altitude_compare_plot.clear()
+        self.altitude_compare_plot.addLegend(offset=(14, 14))
+        self.altitude_banner.hide()
+        plotted = False
+        gen_distance = tgt_distance = None
+        if need_generated and self.generated is not None and self.generated.get("alt") is not None:
+            gen_distance = self._distance_km(generated_ne)
+            self.altitude_compare_plot.plot(
+                gen_distance,
+                self.generated["alt"],
+                pen=pg.mkPen(self.GENERATED_COLOR, width=1.5),
+                name="Generated altitude",
+            )
+            plotted = True
+        if need_target and self.target is not None and self.target.get("alt") is not None:
+            tgt_distance = self._distance_km(target_ne)
+            self.altitude_compare_plot.plot(
+                tgt_distance,
+                self.target["alt"],
+                pen=pg.mkPen(self.TARGET_COLOR, width=1.5),
+                name="Target altitude",
+            )
+            plotted = True
+        metrics = None
+        if (
+            need_generated
+            and need_target
+            and self.generated is not None
+            and self.target is not None
+            and self.generated.get("alt") is not None
+            and self.target.get("alt") is not None
+            and gen_distance is not None
+            and tgt_distance is not None
+        ):
+            gen_alt = np.asarray(self.generated["alt"], dtype=float)
+            tgt_alt = np.asarray(self.target["alt"], dtype=float)
+            finite_target = np.isfinite(tgt_distance) & np.isfinite(tgt_alt)
+            finite_generated = np.isfinite(gen_distance) & np.isfinite(gen_alt)
+            if finite_target.sum() >= 2 and finite_generated.any():
+                interp = np.interp(gen_distance[finite_generated], tgt_distance[finite_target], tgt_alt[finite_target])
+                residual = gen_alt[finite_generated] - interp
+                metrics = {
+                    "rms": float(np.sqrt(np.mean(residual ** 2))),
+                    "max_abs": float(np.max(np.abs(residual))),
+                    "mean": float(np.mean(residual)),
+                    "gen_min": float(np.nanmin(gen_alt)),
+                    "gen_max": float(np.nanmax(gen_alt)),
+                    "target_min": float(np.nanmin(tgt_alt)),
+                    "target_max": float(np.nanmax(tgt_alt)),
+                }
+                self.altitude_banner.setText(
+                    f"Altitude residual RMS  {metrics['rms']:.1f} m     "
+                    f"Mean  {metrics['mean']:.1f} m     Max |error|  {metrics['max_abs']:.1f} m"
+                )
+                self.altitude_banner.show()
+        if not plotted:
+            self.altitude_compare_plot.setTitle(
+                "Altitude comparison - Altitude_m not available in selected CSV file(s)",
+                color=PALETTE["muted"],
+                size="11pt",
+            )
+        else:
+            self.altitude_compare_plot.setTitle("Altitude comparison", color=PALETTE["ink"], size="11pt")
+            self.altitude_compare_plot.enableAutoRange()
+        return metrics
+
+    def _write_description(self, need_generated, need_target, generated_ne, target_ne, metrics, altitude_metrics=None):
         lines = ["PATHS"]
         for name, data, coords in (
             ("Generated trajectory", self.generated, generated_ne),
@@ -1180,6 +1302,7 @@ class OverlayComparePage(QWidget):
                     f"  File: {data['name']}",
                     f"  Points: {len(data['lat']):,}",
                     f"  Length: {length:.2f} km",
+                    f"  Altitude: {'available' if data.get('alt') is not None else 'not available'}",
                     f"  Start: {data['lat'][0]:.6f}, {data['lon'][0]:.6f}",
                     f"  End: {data['lat'][-1]:.6f}, {data['lon'][-1]:.6f}",
                     "",
@@ -1196,6 +1319,18 @@ class OverlayComparePage(QWidget):
                     f"  Maximum: {metrics['max']:.2f} m",
                     f"  Start offset: {metrics['start_off']:.2f} m",
                     f"  End offset: {metrics['end_off']:.2f} m",
+                ]
+            )
+        if altitude_metrics:
+            lines.extend(
+                [
+                    "",
+                    "ALTITUDE",
+                    f"  RMS residual: {altitude_metrics['rms']:.2f} m",
+                    f"  Mean residual: {altitude_metrics['mean']:.2f} m",
+                    f"  Maximum absolute residual: {altitude_metrics['max_abs']:.2f} m",
+                    f"  Generated min / max: {altitude_metrics['gen_min']:.2f} / {altitude_metrics['gen_max']:.2f} m",
+                    f"  Target min / max: {altitude_metrics['target_min']:.2f} / {altitude_metrics['target_max']:.2f} m",
                 ]
             )
         self.summary.setPlainText("\n".join(lines))
@@ -1245,6 +1380,7 @@ class OverlayComparePage(QWidget):
 
     def reset_plot_view(self):
         self.plot_widget.enableAutoRange()
+        self.altitude_compare_plot.enableAutoRange()
         self.window.statusBar().showMessage("Comparison view reset", 3000)
 
 
