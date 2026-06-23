@@ -205,10 +205,29 @@ class TrajectoryPage(QWidget):
         self.latitude.setValue(-90)
         self.forward_axis = QComboBox()
         self.forward_axis.addItems(["+X", "+Y", "-X", "-Y"])
+        self.leveling_tau = QDoubleSpinBox()
+        self.leveling_tau.setRange(10, 10000)
+        self.leveling_tau.setDecimals(0)
+        self.leveling_tau.setValue(600)
+        self.leveling_tau.setSuffix(" s")
+        self.output_spacing = QDoubleSpinBox()
+        self.output_spacing.setRange(0.1, 100)
+        self.output_spacing.setDecimals(2)
+        self.output_spacing.setValue(1.0)
+        self.output_spacing.setSuffix(" m")
+        self.heading_plan = QComboBox()
+        self.heading_plan.addItem("Marker-smoothed (recommended)", "marker-smooth")
+        self.heading_plan.addItem("Raw gyro + segment anchoring", "none")
         self.refine = QCheckBox("Refine heading with continuity smoother")
         self.refine.setToolTip("Uses SciPy for a smoother marker-to-marker heading correction.")
+        self.refine.setChecked(True)
+        self.refine.toggled.connect(lambda checked: self.heading_plan.setCurrentIndex(0 if checked else 1))
+        self.heading_plan.currentIndexChanged.connect(lambda: self.refine.setChecked(self.heading_plan.currentData() == "marker-smooth"))
         form.addRow("Launcher latitude", self.latitude)
         form.addRow("IMU forward axis", self.forward_axis)
+        form.addRow("Leveling time constant", self.leveling_tau)
+        form.addRow("Output spacing", self.output_spacing)
+        form.addRow("Heading plan", self.heading_plan)
         form.addRow("", self.refine)
         p2.layout().addLayout(form)
         layout.addWidget(p2)
@@ -294,12 +313,26 @@ class TrajectoryPage(QWidget):
         tabs = QTabWidget()
         chart_panel = panel()
         self.trajectory_plot = pg.PlotWidget()
-        _configure_plot(self.trajectory_plot, "Trajectory preview", "East (m)", "North (m)")
+        _configure_plot(self.trajectory_plot, "Horizontal NED trajectory", "East (m)", "North (m)")
         self.trajectory_plot.setAspectLocked(True)
         self.trajectory_plot.setMenuEnabled(True)
         self.trajectory_plot.addLegend(offset=(14, 14))
         chart_panel.layout().addWidget(self.trajectory_plot)
-        tabs.addTab(chart_panel, "Trajectory")
+        tabs.addTab(chart_panel, "NED plan")
+        geo_panel = panel()
+        self.geo_plot = pg.PlotWidget()
+        _configure_plot(self.geo_plot, "Geodetic trajectory", "Longitude", "Latitude")
+        self.geo_plot.setMenuEnabled(True)
+        self.geo_plot.addLegend(offset=(14, 14))
+        geo_panel.layout().addWidget(self.geo_plot)
+        tabs.addTab(geo_panel, "Latitude / Longitude")
+        altitude_panel = panel()
+        self.altitude_plot = pg.PlotWidget()
+        _configure_plot(self.altitude_plot, "Altitude profile", "Along-track distance (km)", "Altitude (m)")
+        self.altitude_plot.setMenuEnabled(True)
+        self.altitude_plot.addLegend(offset=(14, 14))
+        altitude_panel.layout().addWidget(self.altitude_plot)
+        tabs.addTab(altitude_panel, "Altitude")
         attitude_host = QWidget()
         attitude_layout = QVBoxLayout(attitude_host)
         attitude_layout.setContentsMargins(0, 8, 0, 0)
@@ -414,6 +447,9 @@ class TrajectoryPage(QWidget):
             latitude_deg=latitude,
             forward_axis=self.forward_axis.currentText(),
             refine_heading=self.refine.isChecked(),
+            leveling_tau=self.leveling_tau.value(),
+            output_spacing_m=self.output_spacing.value(),
+            heading_refinement=self.heading_plan.currentData(),
         )
         self._set_running(True)
         self.progress.setValue(0)
@@ -481,6 +517,8 @@ class TrajectoryPage(QWidget):
         )
         self.trajectory_plot.addItem(scatter)
         self.trajectory_plot.enableAutoRange()
+        self.geo_plot.enableAutoRange()
+        self.altitude_plot.enableAutoRange()
         self.attitude_plot.clear()
         self.attitude_plot.addLegend(offset=(14, 14))
         att = r.get("attitude")
@@ -493,6 +531,29 @@ class TrajectoryPage(QWidget):
                 ("yaw", PALETTE["amber"], "Yaw"),
             ):
                 self.attitude_plot.plot(x, np.degrees(att[key][::att_step]), pen=pg.mkPen(color, width=1.4), name=label)
+        self.geo_plot.clear()
+        self.geo_plot.addLegend(offset=(14, 14))
+        mean_lat = float(np.nanmean(t["lat"]))
+        self.geo_plot.setAspectLocked(True, ratio=1 / max(np.cos(np.radians(mean_lat)), 0.1))
+        self.geo_plot.plot(t["lon"][::step], t["lat"][::step], pen=pg.mkPen(PALETTE["blue"], width=1.2), name="Reconstructed")
+        self.geo_plot.addItem(
+            pg.ScatterPlotItem(
+                x=[t["lon"][0]],
+                y=[t["lat"][0]],
+                symbol="o",
+                size=11,
+                brush=PALETTE["green"],
+                pen=pg.mkPen(PALETTE["surface"], width=1),
+                name="Launcher",
+            )
+        )
+        self.geo_plot.enableAutoRange()
+        self.altitude_plot.clear()
+        self.altitude_plot.addLegend(offset=(14, 14))
+        distance_km = np.r_[0, np.cumsum(np.hypot(np.diff(t["N"]), np.diff(t["E"])))] / 1000.0
+        if "alt" in t:
+            self.altitude_plot.plot(distance_km[::step], t["alt"][::step], pen=pg.mkPen(PALETTE["blue"], width=1.4), name="Reconstructed")
+        self.altitude_plot.enableAutoRange()
         self.length_metric.value_label.setText(f"{d['length_m'] / 1000:.2f} km")
         self.markers_metric.value_label.setText(str(d["n_markers"]))
         self.method_metric.value_label.setText("Smoother" if d.get("method") == "smoother" else "Rigid")
@@ -517,6 +578,8 @@ class TrajectoryPage(QWidget):
 
     def reset_plot_views(self):
         self.trajectory_plot.enableAutoRange()
+        self.geo_plot.enableAutoRange()
+        self.altitude_plot.enableAutoRange()
         self.attitude_plot.enableAutoRange()
         self.window.statusBar().showMessage("Plot views reset", 3000)
 
@@ -541,9 +604,15 @@ class TrajectoryPage(QWidget):
         if mode in ("latlong", "both"):
             data["Latitude"] = np.asarray(t["lat"])[idx]
             data["Longitude"] = np.asarray(t["lon"])[idx]
+            if "alt" in t:
+                data["Altitude_m"] = np.asarray(t["alt"])[idx]
         if mode in ("ned", "both"):
             data["North_m"] = north[idx]
             data["East_m"] = east[idx]
+            if mode == "ned" and "alt" in t:
+                data["Altitude_m"] = np.asarray(t["alt"])[idx]
+            if "Down" in t:
+                data["Down_m"] = np.asarray(t["Down"])[idx]
         pd.DataFrame(data).to_csv(path, index=False)
         self.window.statusBar().showMessage(f"Saved {len(idx):,} points", 5000)
 

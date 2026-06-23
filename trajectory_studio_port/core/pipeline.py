@@ -17,6 +17,9 @@ class Config:
     latitude_deg: float | None = None
     forward_axis: str = "+X"
     refine_heading: bool = False
+    leveling_tau: float = 600.0
+    output_spacing_m: float = 1.0
+    heading_refinement: str = "marker-smooth"
 
 
 def _config_value(config, key, default=None):
@@ -65,7 +68,11 @@ def run(config, progress_cb=None):
     counts = list(_config_value(config, "counts_per_rev") or [4.0])
     wheel_diam = float(np.median(wheel_diams))
     counts_per_rev = float(np.median(counts))
-    heading = "marker-smooth" if _config_value(config, "refine_heading", False) else "none"
+    heading = _config_value(config, "heading_refinement", None)
+    if heading is None:
+        heading = "marker-smooth" if _config_value(config, "refine_heading", False) else "none"
+    tau = float(_config_value(config, "leveling_tau", 600.0))
+    step_m = float(_config_value(config, "output_spacing_m", 1.0))
     log_lines = []
 
     def log(message):
@@ -84,7 +91,7 @@ def run(config, progress_cb=None):
             progress(0.88, "Reconstructing trajectory from markers...")
 
     try:
-        out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, 600, 1.0, log, heading)
+        out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log, heading)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -103,8 +110,10 @@ def run(config, progress_cb=None):
         "t": out["Time_s"].to_numpy(float),
         "N": out["North_m"].to_numpy(float),
         "E": out["East_m"].to_numpy(float),
+        "Down": out["Down_m"].to_numpy(float),
         "lat": out["Latitude"].to_numpy(float),
         "lon": out["Longitude"].to_numpy(float),
+        "alt": out["Altitude_m"].to_numpy(float),
     }
     marker_data = {
         "t": markers.t.to_numpy(float),
@@ -119,7 +128,7 @@ def run(config, progress_cb=None):
     diagnostics = {
         "length_m": length_m,
         "n_markers": int(len(markers)),
-        "method": "smoother" if _config_value(config, "refine_heading", False) else "rigid",
+        "method": "smoother" if heading == "marker-smooth" else "rigid",
         "scale_med": 1.0,
         "scale_min": 1.0,
         "scale_max": 1.0,
