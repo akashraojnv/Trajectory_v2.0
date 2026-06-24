@@ -398,11 +398,16 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
         Nraw=np.cumsum(ds*np.cos(hw)); Eraw=np.cumsum(ds*np.sin(hw))
     Nr=np.interp(md,Dw,Nraw); Er=np.interp(md,Dw,Eraw)
     if step_m is None or float(step_m) <= 0:
-        s_out=np.union1d(Dw, md)
-        log(f"  output spacing disabled: using {len(s_out)} INS/marker samples")
+        s_raw=np.r_[Dw, md]
+        to_raw=np.r_[tw, np.interp(md, Dw, tw)]
+        No_raw=np.r_[Nraw, np.interp(md, Dw, Nraw)]
+        Eo_raw=np.r_[Eraw, np.interp(md, Dw, Eraw)]
+        order=np.argsort(s_raw, kind='mergesort')
+        s_out=s_raw[order]; to=to_raw[order]; No=No_raw[order]; Eo=Eo_raw[order]
+        log(f"  output spacing disabled: using {len(tw)} INS rows plus {len(md)} marker anchors")
     else:
         s_out=np.union1d(np.arange(0,Dw[-1]+1e-9,float(step_m)), md)
-    No=np.interp(s_out,Dw,Nraw); Eo=np.interp(s_out,Dw,Eraw); to=np.interp(s_out,Dw,tw)
+        No=np.interp(s_out,Dw,Nraw); Eo=np.interp(s_out,Dw,Eraw); to=np.interp(s_out,Dw,tw)
     seg=np.clip(np.searchsorted(md,s_out,side='right')-1,0,len(mt)-2)
     Nc=np.empty_like(No); Ec=np.empty_like(Eo)
     for i in range(len(mt)-1):

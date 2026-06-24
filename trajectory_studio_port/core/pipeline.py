@@ -202,6 +202,8 @@ def run(config, progress_cb=None):
         "output_dir": output_dir,
         "trajectory_ned_path": ned_path,
         "trajectory_latlon_path": latlon_path,
+        "output_rows": int(len(out)),
+        "output_spacing_m": step_m,
         "log": log_lines,
     }
     result = {

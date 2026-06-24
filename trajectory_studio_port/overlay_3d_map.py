@@ -292,6 +292,21 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         for (const entity of selectionPreview) viewer.entities.remove(entity);
         selectionPreview = [];
       }}
+      function setBoxSelectEnabled(enabled) {{
+        boxSelectEnabled = enabled;
+        document.getElementById("boxSelect").classList.toggle("active", boxSelectEnabled);
+        if (boxSelectEnabled) {{
+          setSelectionHint("Drag a box on the map to select trajectory points.");
+          viewer.scene.screenSpaceCameraController.enableRotate = false;
+          viewer.scene.screenSpaceCameraController.enableTranslate = false;
+        }} else {{
+          dragStart = null;
+          selectBox.style.display = "none";
+          setSelectionHint("", false);
+          viewer.scene.screenSpaceCameraController.enableRotate = true;
+          viewer.scene.screenSpaceCameraController.enableTranslate = true;
+        }}
+      }}
       function canvasRectFromPoints(a, b) {{
         return {{
           left: Math.min(a.x, b.x),
@@ -308,6 +323,13 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         selectBox.style.height = `${{Math.max(1, r.bottom - r.top)}}px`;
         selectBox.style.display = "block";
       }}
+      function canvasPositionFromMouseEvent(event) {{
+        const rect = viewer.canvas.getBoundingClientRect();
+        return {{
+          x: event.clientX - rect.left,
+          y: event.clientY - rect.top
+        }};
+      }}
       function collectBoxSelection(a, b) {{
         const r = canvasRectFromPoints(a, b);
         let best = null;
@@ -315,10 +337,10 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
           const selected = [];
           for (const c of path.coordinates) {{
             const h = displayHeight(path, c);
-            const screen = Cesium.SceneTransforms.wgs84ToWindowCoordinates(
-              viewer.scene,
-              Cesium.Cartesian3.fromDegrees(c[0], c[1], h)
-            );
+            const cartesian = Cesium.Cartesian3.fromDegrees(c[0], c[1], h);
+            const screen = Cesium.SceneTransforms.worldToWindowCoordinates
+              ? Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, cartesian)
+              : viewer.scene.cartesianToCanvasCoordinates(cartesian);
             if (!screen) continue;
             if (screen.x >= r.left && screen.x <= r.right && screen.y >= r.top && screen.y <= r.bottom) {{
               selected.push(c);
@@ -352,8 +374,18 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       function finishBoxSelection(endPosition) {{
         selectBox.style.display = "none";
         if (!dragStart) return;
-        const selection = collectBoxSelection(dragStart, endPosition);
+        const startPosition = dragStart;
         dragStart = null;
+        setBoxSelectEnabled(false);
+        let selection = null;
+        try {{
+          selection = collectBoxSelection(startPosition, endPosition);
+        }} catch (error) {{
+          setSelectionHint("Could not complete box selection.");
+          console.error(error);
+          setTimeout(() => setSelectionHint("", false), 2200);
+          return;
+        }}
         if (!selection) {{
           setSelectionHint("No trajectory points found in selected box.");
           setTimeout(() => setSelectionHint("", false), 2200);
@@ -425,19 +457,7 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         document.getElementById("toggleSettings").textContent = hidden ? "Show settings" : "Hide settings";
       }};
       document.getElementById("boxSelect").onclick = () => {{
-        boxSelectEnabled = !boxSelectEnabled;
-        document.getElementById("boxSelect").classList.toggle("active", boxSelectEnabled);
-        if (boxSelectEnabled) {{
-          setSelectionHint("Drag a box on the map to select trajectory points.");
-          viewer.scene.screenSpaceCameraController.enableRotate = false;
-          viewer.scene.screenSpaceCameraController.enableTranslate = false;
-        }} else {{
-          dragStart = null;
-          selectBox.style.display = "none";
-          setSelectionHint("", false);
-          viewer.scene.screenSpaceCameraController.enableRotate = true;
-          viewer.scene.screenSpaceCameraController.enableTranslate = true;
-        }}
+        setBoxSelectEnabled(!boxSelectEnabled);
       }};
 
       const boxHandler = new Cesium.ScreenSpaceEventHandler(viewer.canvas);
@@ -454,6 +474,22 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         if (!boxSelectEnabled || !dragStart) return;
         finishBoxSelection(movement.position);
       }}, Cesium.ScreenSpaceEventType.LEFT_UP);
+      viewer.canvas.addEventListener("mousedown", event => {{
+        if (!boxSelectEnabled || event.button !== 0) return;
+        event.preventDefault();
+        dragStart = canvasPositionFromMouseEvent(event);
+        updateSelectBox(dragStart, dragStart);
+      }}, true);
+      window.addEventListener("mousemove", event => {{
+        if (!boxSelectEnabled || !dragStart) return;
+        event.preventDefault();
+        updateSelectBox(dragStart, canvasPositionFromMouseEvent(event));
+      }}, true);
+      window.addEventListener("mouseup", event => {{
+        if (!boxSelectEnabled || !dragStart || event.button !== 0) return;
+        event.preventDefault();
+        finishBoxSelection(canvasPositionFromMouseEvent(event));
+      }}, true);
 
       const curtainEntities = [];
       for (const path of paths) {{

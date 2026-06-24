@@ -111,7 +111,7 @@ class ExportDialog(QDialog):
         layout.addLayout(
             section_heading(
                 "Coordinate format",
-                "The exported path is sampled at approximately one point per metre.",
+                "The exported path uses the reconstructed rows currently held by the app.",
             )
         )
         self.combo = QComboBox()
@@ -589,6 +589,8 @@ class TrajectoryPage(QWidget):
         self.method_metric.value_label.setText("Smoother" if d.get("method") == "smoother" else "Rigid")
         self.scale_metric.value_label.setText(f"{d['scale_med']:.4f}")
         bias = ", ".join(f"{v:.3f}" for v in d.get("gyro_bias_dph", []))
+        spacing_value = d.get("output_spacing_m")
+        spacing_text = "every INS row" if spacing_value is None else f"{spacing_value:.2f} m"
         self.diagnostics.setPlainText(
             "ALIGNMENT\n"
             f"Status             {'confirmed' if d.get('align_ok') else 'review required'}\n"
@@ -599,6 +601,8 @@ class TrajectoryPage(QWidget):
             "RECONSTRUCTION\n"
             f"Method             {d.get('method') or 'rigid'}\n"
             f"Path length        {d['length_m'] / 1000:.3f} km\n"
+            f"Output rows        {d.get('output_rows', len(t['N'])):,}\n"
+            f"Output spacing     {spacing_text}\n"
             f"Marker count       {d['n_markers']}\n"
             f"Scale min / med / max  {d['scale_min']:.4f} / {d['scale_med']:.4f} / {d['scale_max']:.4f}\n\n"
             "ORIGIN\n"
@@ -624,11 +628,7 @@ class TrajectoryPage(QWidget):
             return
         t = self.result["trajectory"]
         north, east = np.asarray(t["N"]), np.asarray(t["E"])
-        distance = np.r_[0, np.cumsum(np.hypot(np.diff(north), np.diff(east)))]
-        idx = np.unique(np.searchsorted(distance, np.arange(0, distance[-1], 1.0)))
-        idx = idx[idx < len(north)]
-        if not len(idx):
-            idx = np.arange(len(north))
+        idx = np.arange(len(north))
         data = {"Time_s": np.asarray(t["t"])[idx]}
         mode = dialog.mode()
         if mode in ("latlong", "both"):
