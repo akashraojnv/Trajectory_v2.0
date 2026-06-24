@@ -1,11 +1,12 @@
 import glob
+import json
 import os
 import sys
 
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PyQt6.QtCore import QThread, Qt, QUrl
+from PyQt6.QtCore import QObject, QThread, Qt, QUrl, pyqtSlot
 from PyQt6.QtGui import QAction, QPainter, QPageSize, QPdfWriter
 from PyQt6.QtSvg import QSvgGenerator
 from PyQt6.QtWidgets import (
@@ -74,6 +75,20 @@ try:
 except ImportError:
     QWebEngineView = None
 
+try:
+    from PyQt6.QtWebChannel import QWebChannel
+except ImportError:
+    QWebChannel = None
+
+
+class MapSelectionBridge(QObject):
+    def __init__(self, overlay_page):
+        super().__init__(overlay_page)
+        self.overlay_page = overlay_page
+
+    @pyqtSlot(str)
+    def selectAltitudeRange(self, payload):
+        self.overlay_page._on_map3d_selection_payload(payload)
 
 def _configure_plot(plot, title="", x_label="", y_label=""):
     plot.setBackground(PALETTE["surface"])
@@ -987,7 +1002,7 @@ class OverlayComparePage(QWidget):
         self.altitude_scale.setDecimals(1)
         self.altitude_scale.setValue(10.0)
         self.altitude_scale.setSuffix("x")
-        self.altitude_scale.setToolTip("Visual multiplier for Altitude_m in the 3D map only.")
+        self.altitude_scale.setToolTip("Visual multiplier for relative altitude in the 3D map only.")
         self.altitude_scale.valueChanged.connect(self._on_option_changed)
         scale_row.addWidget(self.altitude_scale)
         scale_row.addStretch()
@@ -1057,6 +1072,7 @@ class OverlayComparePage(QWidget):
         altitude.layout().addWidget(self.altitude_residual_plot, 1)
         altitude.layout().addWidget(self.altitude_banner)
         tabs.addTab(altitude, "Altitude")
+        self._create_altitude3d_dialog()
         map_panel = panel()
         if MAP_AVAILABLE and QWebEngineView is not None:
             self.map_view = QWebEngineView()
@@ -1071,19 +1087,92 @@ class OverlayComparePage(QWidget):
             map_panel.layout().addWidget(hint, 1)
         tabs.addTab(map_panel, "2D Map")
         map3d_panel = panel()
+        map3d_toolbar = QHBoxLayout()
+        self.altitude3d_button = QPushButton("Altitude analysis")
+        self.altitude3d_button.setCheckable(True)
+        self.altitude3d_button.setToolTip("Show or hide the altitude range analysis popup for the 3D map.")
+        self.altitude3d_button.toggled.connect(self._toggle_altitude3d_popup)
+        map3d_toolbar.addStretch()
+        map3d_toolbar.addWidget(self.altitude3d_button)
+        map3d_panel.layout().addLayout(map3d_toolbar)
         if MAP_AVAILABLE and QWebEngineView is not None:
             self.map3d_view = QWebEngineView()
             self.map3d_view.setMinimumHeight(360)
             configure_web_view(self.map3d_view)
+            if QWebChannel is not None:
+                self.map3d_channel = QWebChannel(self.map3d_view.page())
+                self.map3d_selection_bridge = MapSelectionBridge(self)
+                self.map3d_channel.registerObject("selectionBridge", self.map3d_selection_bridge)
+                self.map3d_view.page().setWebChannel(self.map3d_channel)
+            else:
+                self.map3d_channel = None
+                self.map3d_selection_bridge = None
             map3d_panel.layout().addWidget(self.map3d_view, 1)
             self.map3d_view.setHtml(placeholder_3d_html())
         else:
             self.map3d_view = None
+            self.map3d_channel = None
+            self.map3d_selection_bridge = None
             hint = _label(missing_map_dependency_text(), muted=True, wrap=True)
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             map3d_panel.layout().addWidget(hint, 1)
         tabs.addTab(map3d_panel, "3D Map")
         return tabs
+
+    def _create_altitude3d_dialog(self):
+        self.altitude3d_dialog = QDialog(self)
+        self.altitude3d_dialog.setWindowTitle("3D map altitude analysis")
+        self.altitude3d_dialog.resize(980, 720)
+        self.altitude3d_dialog.finished.connect(self._on_altitude3d_dialog_closed)
+        layout = QVBoxLayout(self.altitude3d_dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
+        self.altitude3d_view = pg.PlotWidget()
+        _configure_plot(self.altitude3d_view, "Altitude analysis projection", "Projected distance", "Projected altitude")
+        self.altitude3d_view.setMinimumHeight(360)
+        self.altitude3d_view.setMenuEnabled(True)
+        self.altitude3d_select_plot = pg.PlotWidget()
+        _configure_plot(
+            self.altitude3d_select_plot,
+            "Select 3D map altitude range",
+            "Along-track distance (km)",
+            "Altitude (m)",
+        )
+        self.altitude3d_select_plot.setMinimumHeight(170)
+        self.altitude3d_select_plot.setMenuEnabled(True)
+        self.altitude3d_region = pg.LinearRegionItem()
+        self.altitude3d_region.setZValue(10)
+        self.altitude3d_region.sigRegionChangeFinished.connect(self._update_altitude3d_selection)
+        self.altitude3d_select_plot.addItem(self.altitude3d_region)
+        self.altitude3d_metrics = QLabel("Plot a 3D map trajectory with altitude, then drag the selected range to inspect dips, rises, and slopes.")
+        self.altitude3d_metrics.setObjectName("OverlayMetrics")
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.addWidget(self.altitude3d_select_plot, 1)
+        lower_layout.addWidget(self.altitude3d_metrics)
+        split.addWidget(self.altitude3d_view)
+        split.addWidget(lower)
+        split.setSizes([500, 220])
+        layout.addWidget(split, 1)
+        self._altitude3d_data = None
+        self._altitude3d_updating_region = False
+        self._altitude3d_selection_items = []
+
+    def _toggle_altitude3d_popup(self, checked):
+        if checked:
+            self.altitude3d_dialog.show()
+            self.altitude3d_dialog.raise_()
+            self.altitude3d_dialog.activateWindow()
+        else:
+            self.altitude3d_dialog.hide()
+
+    def _on_altitude3d_dialog_closed(self):
+        if hasattr(self, "altitude3d_button"):
+            self.altitude3d_button.blockSignals(True)
+            self.altitude3d_button.setChecked(False)
+            self.altitude3d_button.blockSignals(False)
 
     def select_file(self, kind):
         title = "Select generated trajectory CSV" if kind == "generated" else "Select target route CSV"
@@ -1246,6 +1335,7 @@ class OverlayComparePage(QWidget):
         else:
             self.metrics_banner.hide()
         altitude_metrics = self._draw_altitude_comparison(need_generated, need_target, generated_data, target_data, generated_ne, target_ne)
+        self._draw_altitude3d_analysis(need_generated, need_target, generated_data, target_data, generated_ne, target_ne)
         self._write_description(need_generated, need_target, generated_data, target_data, generated_ne, target_ne, metrics, altitude_metrics)
         self.plotted = True
         self.save_button.setEnabled(True)
@@ -1391,6 +1481,257 @@ class OverlayComparePage(QWidget):
             self.altitude_residual_plot.addLine(y=0, pen=pg.mkPen("#172230", width=0.8))
         return metrics
 
+    def _clear_altitude3d_view(self):
+        if self.altitude3d_view is None:
+            return
+        self.altitude3d_view.clear()
+
+    def _clear_altitude3d_selection_items(self):
+        if self.altitude3d_select_plot is None:
+            return
+        for item in getattr(self, "_altitude3d_selection_items", []):
+            self.altitude3d_select_plot.removeItem(item)
+        self._altitude3d_selection_items = []
+
+    def _project_altitude3d(self, pos):
+        pos = np.asarray(pos, dtype=float)
+        if pos.size == 0:
+            return np.asarray([]), np.asarray([])
+        x = pos[:, 0] + pos[:, 1] * 0.45
+        y = pos[:, 2] + pos[:, 1] * 0.20
+        return x, y
+
+    def _add_altitude3d_line(self, pos, color, width=2.0, name=None):
+        if self.altitude3d_view is None or len(pos) < 2:
+            return
+        x, y = self._project_altitude3d(pos)
+        self.altitude3d_view.plot(x, y, pen=pg.mkPen(color, width=width), name=name)
+
+    def _set_altitude3d_dataset(self, name, n, e, alt, color, selected_label=None):
+        if self.altitude3d_view is None or self.altitude3d_select_plot is None:
+            return False
+        n = np.asarray(n, dtype=float)
+        e = np.asarray(e, dtype=float)
+        alt = np.asarray(alt, dtype=float)
+        finite = np.isfinite(n) & np.isfinite(e) & np.isfinite(alt)
+        if finite.sum() < 2:
+            self._altitude3d_data = None
+            self._clear_altitude3d_view()
+            self._clear_altitude3d_selection_items()
+            self.altitude3d_metrics.setText("Altitude analysis requires at least two finite selected altitude points.")
+            return False
+        n = n[finite]
+        e = e[finite]
+        alt = alt[finite]
+        distance_km = np.r_[0, np.cumsum(np.hypot(np.diff(n), np.diff(e)))] / 1000.0
+        alt_rel = (alt - np.nanmin(alt)) * self.altitude_scale.value()
+        alt_rel = alt_rel - np.nanmean(alt_rel)
+        pos = np.column_stack((e - np.nanmean(e), n - np.nanmean(n), alt_rel))
+        if len(pos) > 4000:
+            display_idx = np.unique(np.linspace(0, len(pos) - 1, 4000).astype(int))
+        else:
+            display_idx = np.arange(len(pos))
+        self._altitude3d_data = {
+            "name": name,
+            "distance_km": distance_km,
+            "alt": alt,
+            "pos": pos,
+            "pos_display": pos[display_idx],
+            "base_color": color,
+        }
+
+        self.altitude3d_select_plot.clear()
+        self._altitude3d_selection_items = []
+        if len(distance_km) > 5000:
+            plot_idx = np.unique(np.linspace(0, len(distance_km) - 1, 5000).astype(int))
+        else:
+            plot_idx = np.arange(len(distance_km))
+        self.altitude3d_select_plot.plot(distance_km[plot_idx], alt[plot_idx], pen=pg.mkPen(color, width=1.4), name="Altitude")
+        self.altitude3d_select_plot.addItem(self.altitude3d_region)
+        full_min = float(distance_km[0])
+        full_max = float(distance_km[-1])
+        self._altitude3d_updating_region = True
+        self.altitude3d_region.setBounds((full_min, full_max))
+        self.altitude3d_region.setRegion((full_min, full_max) if selected_label else (full_min + (full_max - full_min) * 0.35, full_min + (full_max - full_min) * 0.65))
+        self._altitude3d_updating_region = False
+        self.altitude3d_select_plot.enableAutoRange()
+        self._update_altitude3d_selection()
+        if selected_label:
+            self.altitude3d_metrics.setText(f"{selected_label}     {self.altitude3d_metrics.text()}")
+        return True
+
+    def _on_map3d_selection_payload(self, payload):
+        try:
+            data = json.loads(payload)
+            coords = np.asarray(data.get("coordinates") or [], dtype=float)
+        except Exception as exc:
+            QMessageBox.warning(self, "3D map selection", f"Could not read selected map range: {exc}")
+            return
+        if coords.ndim != 2 or coords.shape[1] < 3 or len(coords) < 2:
+            self.overlay_status.setText("3D map box selection did not include enough trajectory points.")
+            return
+        lon = coords[:, 0]
+        lat = coords[:, 1]
+        alt = coords[:, 2]
+        lat0 = float(np.nanmean(lat))
+        lon0 = float(np.nanmean(lon))
+        n = (lat - lat0) * 111320.0
+        e = (lon - lon0) * 111320.0 * max(np.cos(np.radians(lat0)), 1e-6)
+        label = data.get("label") or "3D map selection"
+        color = data.get("color") or self.GENERATED_COLOR
+        if self._set_altitude3d_dataset(label, n, e, alt, color, selected_label=f"Map box selected {len(coords):,} points"):
+            self.altitude3d_button.setChecked(True)
+            self.overlay_status.setText(f"3D map box selected {len(coords):,} trajectory points.")
+
+    def _draw_altitude3d_analysis(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne):
+        if self.altitude3d_view is None or self.altitude3d_select_plot is None:
+            return
+        source = None
+        coords = None
+        color = self.GENERATED_COLOR
+        if need_generated and generated_data is not None and generated_data.get("alt") is not None:
+            source = generated_data
+            coords = generated_ne
+            color = self.GENERATED_COLOR
+        elif need_target and target_data is not None and target_data.get("alt") is not None:
+            source = target_data
+            coords = target_ne
+            color = self.TARGET_COLOR
+        if source is None or coords is None:
+            self._altitude3d_data = None
+            self._clear_altitude3d_view()
+            self._clear_altitude3d_selection_items()
+            self.altitude3d_select_plot.clear()
+            self.altitude3d_select_plot.addItem(self.altitude3d_region)
+            self.altitude3d_metrics.setText("Altitude 3D analysis requires a plotted CSV with altitude values.")
+            return
+
+        n = np.asarray(coords[0], dtype=float)
+        e = np.asarray(coords[1], dtype=float)
+        alt = np.asarray(source["alt"], dtype=float)
+        self._set_altitude3d_dataset(source["name"], n, e, alt, color)
+
+    def _selected_altitude3d_indices(self):
+        if not self._altitude3d_data:
+            return None
+        distance = self._altitude3d_data["distance_km"]
+        lo, hi = sorted(self.altitude3d_region.getRegion())
+        idx = np.where((distance >= lo) & (distance <= hi))[0]
+        if len(idx) < 2:
+            nearest = int(np.argmin(np.abs(distance - ((lo + hi) * 0.5))))
+            start = max(0, nearest - 1)
+            stop = min(len(distance), nearest + 2)
+            idx = np.arange(start, stop)
+        return idx
+
+    def _altitude3d_metrics_text(self, idx):
+        data = self._altitude3d_data
+        distance = data["distance_km"][idx]
+        alt = data["alt"][idx]
+        seg_m = np.diff(distance) * 1000.0
+        dz = np.diff(alt)
+        valid = seg_m > 1e-9
+        slopes = np.divide(dz[valid], seg_m[valid], out=np.zeros(valid.sum(), dtype=float), where=seg_m[valid] > 0) * 100.0
+        min_alt_i = int(np.argmin(alt))
+        min_alt = float(alt[min_alt_i])
+        max_alt = float(np.max(alt))
+        start_alt = float(alt[0])
+        end_alt = float(alt[-1])
+        dip_depth = float(max(0.0, np.max(alt[: min_alt_i + 1]) - min_alt))
+        rise_after_dip = float(max(0.0, np.max(alt[min_alt_i:]) - min_alt))
+        if slopes.size:
+            min_slope = float(np.min(slopes))
+            max_slope = float(np.max(slopes))
+        else:
+            min_slope = max_slope = 0.0
+        return (
+            f"{data['name']}     Range {distance[0]:.3f}-{distance[-1]:.3f} km     "
+            f"Min/Max alt {min_alt:.2f}/{max_alt:.2f} m     "
+            f"Dip depth {dip_depth:.2f} m     Rise after dip {rise_after_dip:.2f} m     "
+            f"Net {end_alt - start_alt:+.2f} m     "
+            f"Steepest dip {min_slope:.2f}%     Steepest rise {max_slope:.2f}%"
+        )
+
+    def _update_altitude3d_selection(self):
+        if getattr(self, "_altitude3d_updating_region", False) or not self._altitude3d_data:
+            return
+        idx = self._selected_altitude3d_indices()
+        if idx is None or len(idx) < 2:
+            return
+        data = self._altitude3d_data
+        pos = data["pos"]
+        pos_display = data.get("pos_display", pos)
+        alt = data["alt"]
+        distance = data["distance_km"]
+        self._clear_altitude3d_view()
+        self._clear_altitude3d_selection_items()
+        self.altitude3d_view.showGrid(x=True, y=True, alpha=0.16)
+        self._add_altitude3d_line(pos_display, "#8D959C", width=1.4, name="Full route")
+
+        selected = pos[idx]
+        selected_alt = alt[idx]
+        if len(selected) > 3500:
+            draw_idx = np.unique(np.linspace(0, len(selected) - 1, 3500).astype(int))
+            selected_draw = selected[draw_idx]
+            selected_alt_draw = selected_alt[draw_idx]
+        else:
+            selected_draw = selected
+            selected_alt_draw = selected_alt
+        run_kind = None
+        run_points = []
+
+        def flush_run():
+            if run_kind is None or len(run_points) < 2:
+                return
+            if run_kind == "rise":
+                self._add_altitude3d_line(run_points, "#20A464", width=4.0)
+            elif run_kind == "dip":
+                self._add_altitude3d_line(run_points, "#1E88E5", width=4.0)
+            else:
+                self._add_altitude3d_line(run_points, "#EAB94A", width=3.0)
+
+        for i in range(1, len(selected_draw)):
+            delta = selected_alt_draw[i] - selected_alt_draw[i - 1]
+            kind = "rise" if delta > 0.02 else "dip" if delta < -0.02 else "flat"
+            if kind != run_kind:
+                flush_run()
+                run_kind = kind
+                run_points = [selected_draw[i - 1]]
+            run_points.append(selected_draw[i])
+        flush_run()
+
+        min_i = idx[int(np.argmin(selected_alt))]
+        max_i = idx[int(np.argmax(selected_alt))]
+        marker_pos = np.asarray([pos[min_i], pos[max_i]], dtype=float)
+        mx, my = self._project_altitude3d(marker_pos)
+        self.altitude3d_view.addItem(
+            pg.ScatterPlotItem(
+                mx,
+                my,
+                symbol="o",
+                size=12,
+                brush=[pg.mkBrush("#1E88E5"), pg.mkBrush("#20A464")],
+                pen=pg.mkPen(PALETTE["surface"], width=1.2),
+            )
+        )
+        seg_m = np.diff(distance[idx]) * 1000.0
+        dz = np.diff(alt[idx])
+        valid = seg_m > 1e-9
+        if valid.any():
+            slopes = np.divide(dz[valid], seg_m[valid], out=np.zeros(valid.sum(), dtype=float), where=seg_m[valid] > 0)
+            valid_left = idx[:-1][valid]
+            dip_left = int(valid_left[int(np.argmin(slopes))])
+            rise_left = int(valid_left[int(np.argmax(slopes))])
+            for left, color_hex, width in ((dip_left, "#1E88E5", 3.0), (rise_left, "#20A464", 3.0)):
+                item = self.altitude3d_select_plot.plot(
+                    distance[left : left + 2],
+                    alt[left : left + 2],
+                    pen=pg.mkPen(color_hex, width=width),
+                )
+                self._altitude3d_selection_items.append(item)
+        self.altitude3d_metrics.setText(self._altitude3d_metrics_text(idx))
+        self.altitude3d_view.enableAutoRange()
+
     def _write_description(self, need_generated, need_target, generated_data, target_data, generated_ne, target_ne, metrics, altitude_metrics=None):
         lines = ["PATHS"]
         for name, data, coords in (
@@ -1490,6 +1831,10 @@ class OverlayComparePage(QWidget):
         self.plot_widget.enableAutoRange()
         self.altitude_compare_plot.enableAutoRange()
         self.altitude_residual_plot.enableAutoRange()
+        if self.altitude3d_select_plot is not None:
+            self.altitude3d_select_plot.enableAutoRange()
+        if self.altitude3d_view is not None and self._altitude3d_data:
+            self.altitude3d_view.enableAutoRange()
         self.window.statusBar().showMessage("Comparison view reset", 3000)
 
 
