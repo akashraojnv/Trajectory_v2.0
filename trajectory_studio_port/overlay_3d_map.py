@@ -63,7 +63,12 @@ def render_3d_overlay_map(
     center_lat = float(np.mean(all_coords[:, 1]))
     lon_span = float(np.ptp(all_coords[:, 0]))
     lat_span = float(np.ptp(all_coords[:, 1]))
-    vertical_span = float(np.ptp(all_coords[:, 2])) if len(all_coords) else 0.0
+    visual_heights = []
+    for path in paths:
+        coords = path["coordinates"]
+        min_altitude = min(c[2] for c in coords)
+        visual_heights.extend(5.0 + (c[2] - min_altitude) * altitude_exaggeration for c in coords)
+    vertical_span = float(np.ptp(visual_heights)) if visual_heights else 0.0
     height = max(800.0, max(lon_span, lat_span) * 111320.0 * 2.5, vertical_span * 10.0)
     token = os.environ.get("CESIUM_ION_TOKEN", "").strip()
     html = _build_html(
@@ -96,6 +101,7 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <script>window.CESIUM_BASE_URL = "{CESIUM_BASE_URL}";</script>
   <script src="{CESIUM_CDN_JS}"></script>
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
   <link href="{CESIUM_CDN_CSS}" rel="stylesheet">
   <style>
     html, body, #cesiumContainer {{ width:100%; height:100%; margin:0; padding:0; overflow:hidden; background:#172230; }}
@@ -118,12 +124,38 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       padding:5px 7px; margin:2px 2px 2px 0; font-weight:600; cursor:pointer;
     }}
     #controls button.active {{ background:#193A55; color:white; border-color:#193A55; }}
+    #mapTools {{
+      position:absolute; right:14px; bottom:14px; z-index:3; background:rgba(251,250,246,.94);
+      color:#172230; border:1px solid #D8D5CC; border-radius:8px; padding:8px;
+      font:12px "Segoe UI", sans-serif;
+    }}
+    #mapTools button {{
+      background:#EEECE5; color:#172230; border:1px solid #D8D5CC; border-radius:6px;
+      padding:5px 7px; margin:2px; font-weight:600; cursor:pointer;
+    }}
+    #mapTools button.active {{ background:#193A55; color:white; border-color:#193A55; }}
+    #selectBox {{
+      position:absolute; z-index:4; border:2px solid #20A464; background:rgba(32,164,100,.15);
+      pointer-events:none; display:none;
+    }}
+    #selectHint {{
+      position:absolute; left:14px; bottom:14px; z-index:3; background:rgba(25,58,85,.92);
+      color:white; border-radius:8px; padding:8px 10px; font:12px "Segoe UI", sans-serif; display:none;
+    }}
+    .hiddenPanel {{ display:none; }}
     .swatch {{ display:inline-block; width:11px; height:11px; border-radius:50%; margin-right:7px; vertical-align:-1px; }}
   </style>
 </head>
 <body>
   <div id="cesiumContainer"></div>
   <div id="legend"></div>
+  <div id="mapTools">
+    <button id="toggleLegend">Hide legend</button>
+    <button id="toggleSettings">Hide settings</button>
+    <button id="boxSelect">Box select</button>
+  </div>
+  <div id="selectBox"></div>
+  <div id="selectHint"></div>
   <div id="controls">
     <div class="group">
       <div class="label">Base map</div>
@@ -211,14 +243,160 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
 
       const paths = {payload};
       const altitudeExaggeration = {float(altitude_exaggeration)!r};
-      const heightLabel = altitudeExaggeration === 1 ? "Height: raw Altitude_m" : `Height: Altitude_m x ${{altitudeExaggeration}}`;
+      const heightLabel = altitudeExaggeration === 1
+        ? "Height: 5 m + relative Altitude_m"
+        : `Height: 5 m + relative Altitude_m x ${{altitudeExaggeration}}`;
       const legend = document.getElementById("legend");
       legend.innerHTML = "<b>Cesium 3D trajectory</b><br>" + paths.map(p =>
         `<span class="swatch" style="background:${{p.color}}"></span>${{p.label}}`
-      ).join("<br>") + `<br><span style='color:#66717D'>${{heightLabel}}</span>`;
+      ).join("<br>") + "<br><span class='swatch' style='background:#1E88E5'></span>Dips / falling slopes"
+        + "<br><span class='swatch' style='background:#20A464'></span>Rises / climbing slopes"
+        + `<br><span style='color:#66717D'>${{heightLabel}}</span>`;
 
       function color(hex, alpha=1.0) {{
         return Cesium.Color.fromCssColorString(hex).withAlpha(alpha);
+      }}
+      function displayHeight(path, coordinate) {{
+        if (path.minAltitude === undefined) {{
+          path.minAltitude = Math.min(...path.coordinates.map(c => c[2]));
+        }}
+        return 5 + (coordinate[2] - path.minAltitude) * altitudeExaggeration;
+      }}
+      function slopeColor(deltaAltitude, fallbackColor) {{
+        if (deltaAltitude > 0.02) return color("#20A464", 1.0);
+        if (deltaAltitude < -0.02) return color("#1E88E5", 1.0);
+        return color(fallbackColor, 1.0);
+      }}
+      function slopeKind(deltaAltitude) {{
+        if (deltaAltitude > 0.02) return "rise";
+        if (deltaAltitude < -0.02) return "dip";
+        return "flat";
+      }}
+      let selectionBridge = null;
+      if (typeof QWebChannel !== "undefined" && typeof qt !== "undefined" && qt.webChannelTransport) {{
+        new QWebChannel(qt.webChannelTransport, channel => {{
+          selectionBridge = channel.objects.selectionBridge || null;
+        }});
+      }}
+      const selectBox = document.getElementById("selectBox");
+      const selectHint = document.getElementById("selectHint");
+      let boxSelectEnabled = false;
+      let dragStart = null;
+      let selectionPreview = [];
+
+      function setSelectionHint(text, visible=true) {{
+        selectHint.textContent = text;
+        selectHint.style.display = visible ? "block" : "none";
+      }}
+      function clearSelectionPreview() {{
+        for (const entity of selectionPreview) viewer.entities.remove(entity);
+        selectionPreview = [];
+      }}
+      function setBoxSelectEnabled(enabled) {{
+        boxSelectEnabled = enabled;
+        document.getElementById("boxSelect").classList.toggle("active", boxSelectEnabled);
+        if (boxSelectEnabled) {{
+          setSelectionHint("Drag a box on the map to select trajectory points.");
+          viewer.scene.screenSpaceCameraController.enableRotate = false;
+          viewer.scene.screenSpaceCameraController.enableTranslate = false;
+        }} else {{
+          dragStart = null;
+          selectBox.style.display = "none";
+          setSelectionHint("", false);
+          viewer.scene.screenSpaceCameraController.enableRotate = true;
+          viewer.scene.screenSpaceCameraController.enableTranslate = true;
+        }}
+      }}
+      function canvasRectFromPoints(a, b) {{
+        return {{
+          left: Math.min(a.x, b.x),
+          top: Math.min(a.y, b.y),
+          right: Math.max(a.x, b.x),
+          bottom: Math.max(a.y, b.y)
+        }};
+      }}
+      function updateSelectBox(a, b) {{
+        const r = canvasRectFromPoints(a, b);
+        selectBox.style.left = `${{r.left}}px`;
+        selectBox.style.top = `${{r.top}}px`;
+        selectBox.style.width = `${{Math.max(1, r.right - r.left)}}px`;
+        selectBox.style.height = `${{Math.max(1, r.bottom - r.top)}}px`;
+        selectBox.style.display = "block";
+      }}
+      function canvasPositionFromMouseEvent(event) {{
+        const rect = viewer.canvas.getBoundingClientRect();
+        return {{
+          x: event.clientX - rect.left,
+          y: event.clientY - rect.top
+        }};
+      }}
+      function collectBoxSelection(a, b) {{
+        const r = canvasRectFromPoints(a, b);
+        let best = null;
+        for (const path of paths) {{
+          const selected = [];
+          for (const c of path.coordinates) {{
+            const h = displayHeight(path, c);
+            const cartesian = Cesium.Cartesian3.fromDegrees(c[0], c[1], h);
+            const screen = Cesium.SceneTransforms.worldToWindowCoordinates
+              ? Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, cartesian)
+              : viewer.scene.cartesianToCanvasCoordinates(cartesian);
+            if (!screen) continue;
+            if (screen.x >= r.left && screen.x <= r.right && screen.y >= r.top && screen.y <= r.bottom) {{
+              selected.push(c);
+            }}
+          }}
+          if (selected.length >= 2 && (!best || selected.length > best.coordinates.length)) {{
+            best = {{ label: path.label, color: path.color, coordinates: selected }};
+          }}
+        }}
+        return best;
+      }}
+      function showSelectionOnMap(selection) {{
+        clearSelectionPreview();
+        if (!selection) return;
+        const path = paths.find(p => p.label === selection.label) || paths[0];
+        const flat = [];
+        for (const c of selection.coordinates) {{
+          flat.push(c[0], c[1], displayHeight(path, c) + 1.5);
+        }}
+        selectionPreview.push(viewer.entities.add({{
+          name: "Selected altitude range",
+          polyline: {{
+            positions: Cesium.Cartesian3.fromDegreesArrayHeights(flat),
+            width: 12,
+            material: Cesium.Color.YELLOW.withAlpha(0.92),
+            depthFailMaterial: Cesium.Color.YELLOW.withAlpha(0.55),
+            clampToGround: false
+          }}
+        }}));
+      }}
+      function finishBoxSelection(endPosition) {{
+        selectBox.style.display = "none";
+        if (!dragStart) return;
+        const startPosition = dragStart;
+        dragStart = null;
+        setBoxSelectEnabled(false);
+        let selection = null;
+        try {{
+          selection = collectBoxSelection(startPosition, endPosition);
+        }} catch (error) {{
+          setSelectionHint("Could not complete box selection.");
+          console.error(error);
+          setTimeout(() => setSelectionHint("", false), 2200);
+          return;
+        }}
+        if (!selection) {{
+          setSelectionHint("No trajectory points found in selected box.");
+          setTimeout(() => setSelectionHint("", false), 2200);
+          return;
+        }}
+        showSelectionOnMap(selection);
+        setSelectionHint(`Selected ${{selection.coordinates.length}} points. Opening altitude analysis...`);
+        setTimeout(() => setSelectionHint("", false), 2400);
+        if (selectionBridge && selectionBridge.selectAltitudeRange) {{
+          selectionBridge.selectAltitudeRange(JSON.stringify(selection));
+        }}
       }}
       function setActive(ids, activeId) {{
         for (const id of ids) document.getElementById(id).classList.toggle("active", id === activeId);
@@ -269,6 +447,49 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       document.getElementById("viewLow").onclick = () => flyView("low");
       document.getElementById("viewSide").onclick = () => flyView("side");
       document.getElementById("viewPath").onclick = () => flyView("path");
+      document.getElementById("toggleLegend").onclick = () => {{
+        const hidden = legend.classList.toggle("hiddenPanel");
+        document.getElementById("toggleLegend").textContent = hidden ? "Show legend" : "Hide legend";
+      }};
+      document.getElementById("toggleSettings").onclick = () => {{
+        const controls = document.getElementById("controls");
+        const hidden = controls.classList.toggle("hiddenPanel");
+        document.getElementById("toggleSettings").textContent = hidden ? "Show settings" : "Hide settings";
+      }};
+      document.getElementById("boxSelect").onclick = () => {{
+        setBoxSelectEnabled(!boxSelectEnabled);
+      }};
+
+      const boxHandler = new Cesium.ScreenSpaceEventHandler(viewer.canvas);
+      boxHandler.setInputAction(movement => {{
+        if (!boxSelectEnabled) return;
+        dragStart = movement.position;
+        updateSelectBox(dragStart, dragStart);
+      }}, Cesium.ScreenSpaceEventType.LEFT_DOWN);
+      boxHandler.setInputAction(movement => {{
+        if (!boxSelectEnabled || !dragStart) return;
+        updateSelectBox(dragStart, movement.endPosition);
+      }}, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+      boxHandler.setInputAction(movement => {{
+        if (!boxSelectEnabled || !dragStart) return;
+        finishBoxSelection(movement.position);
+      }}, Cesium.ScreenSpaceEventType.LEFT_UP);
+      viewer.canvas.addEventListener("mousedown", event => {{
+        if (!boxSelectEnabled || event.button !== 0) return;
+        event.preventDefault();
+        dragStart = canvasPositionFromMouseEvent(event);
+        updateSelectBox(dragStart, dragStart);
+      }}, true);
+      window.addEventListener("mousemove", event => {{
+        if (!boxSelectEnabled || !dragStart) return;
+        event.preventDefault();
+        updateSelectBox(dragStart, canvasPositionFromMouseEvent(event));
+      }}, true);
+      window.addEventListener("mouseup", event => {{
+        if (!boxSelectEnabled || !dragStart || event.button !== 0) return;
+        event.preventDefault();
+        finishBoxSelection(canvasPositionFromMouseEvent(event));
+      }}, true);
 
       const curtainEntities = [];
       for (const path of paths) {{
@@ -277,7 +498,7 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         const maximumHeights = [];
         const minimumHeights = [];
         for (const c of path.coordinates) {{
-          const h = c[2] * altitudeExaggeration;
+          const h = displayHeight(path, c);
           flat.push(c[0], c[1], h);
           wallPositions.push(Cesium.Cartesian3.fromDegrees(c[0], c[1]));
           maximumHeights.push(h);
@@ -300,16 +521,44 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
           name: path.label,
           polyline: {{
             positions,
-            width: 7,
-            material: color(path.color, 1.0),
-            depthFailMaterial: color(path.color, 0.45),
+            width: 3,
+            material: color(path.color, 0.35),
+            depthFailMaterial: color(path.color, 0.25),
             clampToGround: false
           }}
         }});
+        let runKind = null;
+        let runFlat = [];
+        function flushRun() {{
+          if (!runKind || runFlat.length < 6) return;
+          const delta = runKind === "rise" ? 1 : runKind === "dip" ? -1 : 0;
+          viewer.entities.add({{
+            name: path.label + " " + runKind,
+            polyline: {{
+              positions: Cesium.Cartesian3.fromDegreesArrayHeights(runFlat),
+              width: 8,
+              material: slopeColor(delta, path.color),
+              depthFailMaterial: slopeColor(delta, path.color).withAlpha(0.45),
+              clampToGround: false
+            }}
+          }});
+        }}
+        for (let i = 1; i < path.coordinates.length; i++) {{
+          const prev = path.coordinates[i - 1];
+          const curr = path.coordinates[i];
+          const kind = slopeKind(curr[2] - prev[2]);
+          if (kind !== runKind) {{
+            flushRun();
+            runKind = kind;
+            runFlat = [prev[0], prev[1], displayHeight(path, prev)];
+          }}
+          runFlat.push(curr[0], curr[1], displayHeight(path, curr));
+        }}
+        flushRun();
         const start = path.coordinates[0];
         const end = path.coordinates[path.coordinates.length - 1];
-        const startHeight = start[2] * altitudeExaggeration;
-        const endHeight = end[2] * altitudeExaggeration;
+        const startHeight = displayHeight(path, start);
+        const endHeight = displayHeight(path, end);
         viewer.entities.add({{
           name: path.label + " start",
           position: Cesium.Cartesian3.fromDegrees(start[0], start[1], startHeight),
