@@ -36,8 +36,10 @@ is not used for altitude comparison.
 ## GUI
 
 ```powershell
-python trajectory_gui.py
+python trajectory_studio_port/qt_app.py
 ```
+
+(`trajectory_gui.py` is the legacy matplotlib GUI and is kept only for reference.)
 
 The GUI provides:
 

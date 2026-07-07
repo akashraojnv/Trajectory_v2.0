@@ -989,8 +989,8 @@ class OverlayComparePage(QWidget):
         self.sample_points = QSpinBox()
         self.sample_points.setRange(0, 1000000)
         self.sample_points.setSpecialValueText("All rows")
-        self.sample_points.setValue(20000)
-        self.sample_points.setToolTip("Maximum plotted points per CSV. Set to All rows to disable sampling.")
+        self.sample_points.setValue(0)
+        self.sample_points.setToolTip("Plot every CSV row by default. Set a positive value only when you intentionally want display sampling.")
         self.sample_points.valueChanged.connect(self._on_option_changed)
         sample_row.addWidget(self.sample_points)
         sample_row.addStretch()
@@ -1236,7 +1236,8 @@ class OverlayComparePage(QWidget):
 
     def _on_loaded(self, kind, data):
         alt_note = f" / {data['altcol']}" if data.get("altcol") else " / no altitude"
-        text = f"{data['name']}\n{len(data['lat']):,} points - {data['latcol']} / {data['loncol']}{alt_note}"
+        mm_note = f" / {data['mmcol']}" if data.get("mmcol") else ""
+        text = f"{data['name']}\n{len(data['lat']):,} points - {data['latcol']} / {data['loncol']}{alt_note}{mm_note}"
         if kind == "generated":
             self.generated = data
             self.gen_status.setText(text)
@@ -1250,6 +1251,32 @@ class OverlayComparePage(QWidget):
         self._set_loading(False, "Could not load CSV.")
         QMessageBox.critical(self, "Could not load CSV", details)
 
+    def _mm_arrays(self, data):
+        total = len(data["lat"])
+        mask = np.asarray(data.get("mm_mask", np.zeros(total, dtype=bool)), dtype=bool)
+        labels = np.asarray(data.get("mm_label", np.full(total, "", dtype=object)), dtype=object)
+        if len(mask) != total:
+            mask = np.zeros(total, dtype=bool)
+        if len(labels) != total:
+            labels = np.full(total, "", dtype=object)
+        return mask, labels
+
+    def _add_mm_scatter(self, plot, x, y, data, name):
+        mask, _labels = self._mm_arrays(data)
+        if not mask.any():
+            return
+        plot.addItem(
+            pg.ScatterPlotItem(
+                x=np.asarray(x)[mask],
+                y=np.asarray(y)[mask],
+                symbol="t1",
+                size=12,
+                brush=PALETTE["amber"],
+                pen=pg.mkPen(PALETTE["surface"], width=1),
+                name=name,
+            )
+        )
+
     def _draw_path(self, data, coordinates, color, label, degree, annotate):
         if degree:
             x, y = data["lon"], data["lat"]
@@ -1259,6 +1286,7 @@ class OverlayComparePage(QWidget):
         self.plot_widget.plot(x, y, pen=pg.mkPen(color, width=2), name=label)
         self.plot_widget.addItem(pg.ScatterPlotItem([x[0]], [y[0]], symbol="o", size=11, brush=PALETTE["surface"], pen=pg.mkPen(color, width=2)))
         self.plot_widget.addItem(pg.ScatterPlotItem([x[-1]], [y[-1]], symbol="s", size=11, brush=PALETTE["surface"], pen=pg.mkPen(color, width=2)))
+        self._add_mm_scatter(self.plot_widget, x, y, data, f"{label} MM")
         if annotate:
             start = pg.TextItem("start", color=color, anchor=(0, 1))
             start.setPos(x[0], y[0])
@@ -1276,11 +1304,17 @@ class OverlayComparePage(QWidget):
             out = data.copy()
             out["sampled_from"] = total
             return out
-        idx = np.unique(np.linspace(0, total - 1, cap).astype(int))
+        base_idx = np.linspace(0, total - 1, cap).astype(int)
+        mm_mask = np.asarray(data.get("mm_mask", np.zeros(total, dtype=bool)), dtype=bool)
+        if len(mm_mask) != total:
+            mm_mask = np.zeros(total, dtype=bool)
+        idx = np.unique(np.r_[base_idx, np.where(mm_mask)[0]])
         out = data.copy()
         out["lat"] = np.asarray(data["lat"])[idx]
         out["lon"] = np.asarray(data["lon"])[idx]
         out["alt"] = np.asarray(data["alt"])[idx] if data.get("alt") is not None else None
+        out["mm_mask"] = mm_mask[idx]
+        out["mm_label"] = np.asarray(data.get("mm_label", np.full(total, "", dtype=object)), dtype=object)[idx]
         out["sampled_from"] = total
         return out
 
@@ -1412,10 +1446,12 @@ class OverlayComparePage(QWidget):
                 pen=pg.mkPen(self.GENERATED_COLOR, width=1.5),
                 name="Generated altitude",
             )
+            self._add_mm_scatter(self.altitude_compare_plot, gen_distance, generated_data["alt"], generated_data, "Generated MM")
             plotted = True
         if need_target and target_data is not None and target_data.get("alt") is not None:
             tgt_distance = self._distance_km(target_ne)
             self._plot_altitude_with_gaps(tgt_distance, target_data["alt"], self.TARGET_COLOR, "Target altitude")
+            self._add_mm_scatter(self.altitude_compare_plot, tgt_distance, target_data["alt"], target_data, "Target MM")
             plotted = True
         metrics = None
         residual_plotted = False
@@ -1507,7 +1543,7 @@ class OverlayComparePage(QWidget):
         x, y = self._project_altitude3d(pos)
         self.altitude3d_view.plot(x, y, pen=pg.mkPen(color, width=width), name=name)
 
-    def _set_altitude3d_dataset(self, name, n, e, alt, color, selected_label=None):
+    def _set_altitude3d_dataset(self, name, n, e, alt, color, selected_label=None, mm_mask=None, mm_label=None):
         if self.altitude3d_view is None or self.altitude3d_select_plot is None:
             return False
         n = np.asarray(n, dtype=float)
@@ -1520,9 +1556,23 @@ class OverlayComparePage(QWidget):
             self._clear_altitude3d_selection_items()
             self.altitude3d_metrics.setText("Altitude analysis requires at least two finite selected altitude points.")
             return False
+        if mm_mask is None:
+            mm_mask = np.zeros(len(n), dtype=bool)
+        else:
+            mm_mask = np.asarray(mm_mask, dtype=bool)
+            if len(mm_mask) != len(n):
+                mm_mask = np.zeros(len(n), dtype=bool)
+        if mm_label is None:
+            mm_label = np.full(len(n), "", dtype=object)
+        else:
+            mm_label = np.asarray(mm_label, dtype=object)
+            if len(mm_label) != len(n):
+                mm_label = np.full(len(n), "", dtype=object)
         n = n[finite]
         e = e[finite]
         alt = alt[finite]
+        mm_mask = mm_mask[finite]
+        mm_label = mm_label[finite]
         distance_km = np.r_[0, np.cumsum(np.hypot(np.diff(n), np.diff(e)))] / 1000.0
         alt_rel = (alt - np.nanmin(alt)) * self.altitude_scale.value()
         alt_rel = alt_rel - np.nanmean(alt_rel)
@@ -1538,6 +1588,8 @@ class OverlayComparePage(QWidget):
             "pos": pos,
             "pos_display": pos[display_idx],
             "base_color": color,
+            "mm_mask": mm_mask,
+            "mm_label": mm_label,
         }
 
         self.altitude3d_select_plot.clear()
@@ -1547,6 +1599,18 @@ class OverlayComparePage(QWidget):
         else:
             plot_idx = np.arange(len(distance_km))
         self.altitude3d_select_plot.plot(distance_km[plot_idx], alt[plot_idx], pen=pg.mkPen(color, width=1.4), name="Altitude")
+        if mm_mask.any():
+            self.altitude3d_select_plot.addItem(
+                pg.ScatterPlotItem(
+                    x=distance_km[mm_mask],
+                    y=alt[mm_mask],
+                    symbol="t1",
+                    size=12,
+                    brush=PALETTE["amber"],
+                    pen=pg.mkPen(PALETTE["surface"], width=1),
+                    name="MM markers",
+                )
+            )
         self.altitude3d_select_plot.addItem(self.altitude3d_region)
         full_min = float(distance_km[0])
         full_max = float(distance_km[-1])
@@ -1609,7 +1673,8 @@ class OverlayComparePage(QWidget):
         n = np.asarray(coords[0], dtype=float)
         e = np.asarray(coords[1], dtype=float)
         alt = np.asarray(source["alt"], dtype=float)
-        self._set_altitude3d_dataset(source["name"], n, e, alt, color)
+        mm_mask, mm_label = self._mm_arrays(source)
+        self._set_altitude3d_dataset(source["name"], n, e, alt, color, mm_mask=mm_mask, mm_label=mm_label)
 
     def _selected_altitude3d_indices(self):
         if not self._altitude3d_data:
@@ -1667,6 +1732,20 @@ class OverlayComparePage(QWidget):
         self._clear_altitude3d_selection_items()
         self.altitude3d_view.showGrid(x=True, y=True, alpha=0.16)
         self._add_altitude3d_line(pos_display, "#8D959C", width=1.4, name="Full route")
+        mm_mask = np.asarray(data.get("mm_mask", np.zeros(len(pos), dtype=bool)), dtype=bool)
+        if len(mm_mask) == len(pos) and mm_mask.any():
+            mm_x, mm_y = self._project_altitude3d(pos[mm_mask])
+            self.altitude3d_view.addItem(
+                pg.ScatterPlotItem(
+                    mm_x,
+                    mm_y,
+                    symbol="t1",
+                    size=12,
+                    brush=PALETTE["amber"],
+                    pen=pg.mkPen(PALETTE["surface"], width=1),
+                    name="MM markers",
+                )
+            )
 
         selected = pos[idx]
         selected_alt = alt[idx]
@@ -1745,11 +1824,13 @@ class OverlayComparePage(QWidget):
             point_text = f"{len(data['lat']):,}"
             if sampled_from != len(data["lat"]):
                 point_text += f" displayed from {sampled_from:,}"
+            mm_mask, _mm_labels = self._mm_arrays(data)
             lines.extend(
                 [
                     name,
                     f"  File: {data['name']}",
                     f"  Points: {point_text}",
+                    f"  MM markers: {int(mm_mask.sum()):,}" if data.get("mmcol") else "  MM markers: not available",
                     f"  Length: {length:.2f} km",
                     f"  Altitude: {'available' if data.get('alt') is not None else 'not available'}",
                     f"  Start: {data['lat'][0]:.6f}, {data['lon'][0]:.6f}",

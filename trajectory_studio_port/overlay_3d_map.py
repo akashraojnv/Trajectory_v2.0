@@ -4,6 +4,8 @@ import tempfile
 
 import numpy as np
 
+from trajectory_studio_port.measurement import cumulative_latlon_distance
+
 
 CESIUM_BASE_URL = "https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/"
 CESIUM_CDN_JS = CESIUM_BASE_URL + "Cesium.js"
@@ -28,15 +30,35 @@ def _path_payload(data, color, label):
         alt = np.zeros_like(lat)
     else:
         alt = np.asarray(alt, dtype=float)
-        finite = np.isfinite(alt)
-        fill = float(np.nanmedian(alt[finite])) if finite.any() else 0.0
-        alt = np.where(finite, alt, fill)
+        finite_alt = np.isfinite(alt)
+        fill = float(np.nanmedian(alt[finite_alt])) if finite_alt.any() else 0.0
+        alt = np.where(finite_alt, alt, fill)
+    finite = np.isfinite(lat) & np.isfinite(lon) & np.isfinite(alt)
+    lat_f = lat[finite]
+    lon_f = lon[finite]
+    alt_f = alt[finite]
+    distance_m = cumulative_latlon_distance(lat_f, lon_f)
     coordinates = [
         [float(lo), float(la), float(h)]
-        for la, lo, h in zip(lat.tolist(), lon.tolist(), alt.tolist())
-        if np.isfinite(la) and np.isfinite(lo) and np.isfinite(h)
+        for la, lo, h in zip(lat_f.tolist(), lon_f.tolist(), alt_f.tolist())
     ]
-    return {"label": label, "color": color, "coordinates": coordinates}
+    mm_mask = np.asarray(data.get("mm_mask", np.zeros(len(lat), dtype=bool)), dtype=bool)
+    mm_labels = np.asarray(data.get("mm_label", np.full(len(lat), "", dtype=object)), dtype=object)
+    if len(mm_mask) != len(lat):
+        mm_mask = np.zeros(len(lat), dtype=bool)
+    if len(mm_labels) != len(lat):
+        mm_labels = np.full(len(lat), "", dtype=object)
+    marker_mask = finite & mm_mask
+    markers = [
+        {"label": str(marker_label), "coordinate": [float(lo), float(la), float(h)]}
+        for la, lo, h, marker_label in zip(
+            lat[marker_mask].tolist(),
+            lon[marker_mask].tolist(),
+            alt[marker_mask].tolist(),
+            mm_labels[marker_mask].tolist(),
+        )
+    ]
+    return {"label": label, "color": color, "coordinates": coordinates, "distance_m": [float(v) for v in distance_m.tolist()], "markers": markers}
 
 
 def render_3d_overlay_map(
@@ -134,6 +156,8 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       padding:5px 7px; margin:2px; font-weight:600; cursor:pointer;
     }}
     #mapTools button.active {{ background:#193A55; color:white; border-color:#193A55; }}
+    #mapTools select {{ display:block; width:100%; margin:4px 2px; font:12px "Segoe UI", sans-serif; }}
+    #measureResult3d {{ max-width:230px; margin:4px 2px 0; line-height:1.35; color:#34404A; }}
     #selectBox {{
       position:absolute; z-index:4; border:2px solid #20A464; background:rgba(32,164,100,.15);
       pointer-events:none; display:none;
@@ -153,6 +177,10 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
     <button id="toggleLegend">Hide legend</button>
     <button id="toggleSettings">Hide settings</button>
     <button id="boxSelect">Box select</button>
+    <button id="measure3d">Measure</button>
+    <button id="clearMeasure3d">Clear measure</button>
+    <select id="measurePath3d"></select>
+    <div id="measureResult3d">Click two route points.</div>
   </div>
   <div id="selectBox"></div>
   <div id="selectHint"></div>
@@ -187,6 +215,9 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       document.body.innerHTML = "<div style='font:14px Segoe UI,sans-serif;color:#DDE5E8;background:#172230;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px'>Cesium 3D map could not initialize.<br>" + error + "</div>";
       console.error(error);
     }}
+    if (typeof Cesium === "undefined") {{
+      showFailure("Cesium JavaScript did not load. Check internet access or allow the embedded web view to load cesium.com assets.");
+    }} else {{
     try {{
       if (ionToken) Cesium.Ion.defaultAccessToken = ionToken;
       viewer = new Cesium.Viewer("cesiumContainer", {{
@@ -242,15 +273,18 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       reliefLayer.show = false;
 
       const paths = {payload};
+      const mmTriangleSvg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 L30 28 L2 28 Z' fill='%23D98732' stroke='%23FBFAF6' stroke-width='3'/%3E%3C/svg%3E";
       const altitudeExaggeration = {float(altitude_exaggeration)!r};
       const heightLabel = altitudeExaggeration === 1
         ? "Height: 5 m + relative Altitude_m"
         : `Height: 5 m + relative Altitude_m x ${{altitudeExaggeration}}`;
       const legend = document.getElementById("legend");
+      const markerCount = paths.reduce((total, p) => total + ((p.markers || []).length), 0);
       legend.innerHTML = "<b>Cesium 3D trajectory</b><br>" + paths.map(p =>
         `<span class="swatch" style="background:${{p.color}}"></span>${{p.label}}`
       ).join("<br>") + "<br><span class='swatch' style='background:#1E88E5'></span>Dips / falling slopes"
         + "<br><span class='swatch' style='background:#20A464'></span>Rises / climbing slopes"
+        + (markerCount ? "<br><span class='swatch' style='background:#D98732'></span>MM markers" : "")
         + `<br><span style='color:#66717D'>${{heightLabel}}</span>`;
 
       function color(hex, alpha=1.0) {{
@@ -283,6 +317,104 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
       let boxSelectEnabled = false;
       let dragStart = null;
       let selectionPreview = [];
+      let measureEnabled = false;
+      let measurePicks = [];
+      let measureEntities = [];
+      let activeMeasureIndex = 0;
+      const measureSelect = document.getElementById("measurePath3d");
+      const measureButton = document.getElementById("measure3d");
+      const clearMeasureButton = document.getElementById("clearMeasure3d");
+      const measureResult = document.getElementById("measureResult3d");
+      paths.forEach((path, index) => {{
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = path.label;
+        measureSelect.appendChild(option);
+      }});
+      function activeMeasurePath() {{
+        return paths[activeMeasureIndex] || paths[0];
+      }}
+      function haversineMeters(a, b) {{
+        const r = 6371008.8;
+        const p1 = a[1] * Math.PI / 180, p2 = b[1] * Math.PI / 180;
+        const dp = (b[1] - a[1]) * Math.PI / 180;
+        const dl = (b[0] - a[0]) * Math.PI / 180;
+        const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+        return 2 * r * Math.asin(Math.sqrt(h));
+      }}
+      function clearMeasure() {{
+        for (const entity of measureEntities) viewer.entities.remove(entity);
+        measureEntities = [];
+        measurePicks = [];
+        measureResult.textContent = "Click two route points.";
+      }}
+      function nearestMeasurePick(position) {{
+        const path = activeMeasurePath();
+        let best = null;
+        for (let i = 0; i < path.coordinates.length; i++) {{
+          const c = path.coordinates[i];
+          const cartesian = Cesium.Cartesian3.fromDegrees(c[0], c[1], displayHeight(path, c));
+          const screen = Cesium.SceneTransforms.worldToWindowCoordinates
+            ? Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, cartesian)
+            : viewer.scene.cartesianToCanvasCoordinates(cartesian);
+          if (!screen) continue;
+          const dx = screen.x - position.x;
+          const dy = screen.y - position.y;
+          const d2 = dx * dx + dy * dy;
+          if (!best || d2 < best.d2) best = {{ index: i, coordinate: c, d2 }};
+        }}
+        return best;
+      }}
+      function drawMeasure() {{
+        if (measurePicks.length !== 2) return;
+        const path = activeMeasurePath();
+        const a = measurePicks[0];
+        const b = measurePicks[1];
+        const lo = Math.min(a.index, b.index);
+        const hi = Math.max(a.index, b.index);
+        const flat = [];
+        for (const c of path.coordinates.slice(lo, hi + 1)) {{
+          flat.push(c[0], c[1], displayHeight(path, c) + 2.0);
+        }}
+        measureEntities.push(viewer.entities.add({{
+          name: "Measured route segment",
+          polyline: {{
+            positions: Cesium.Cartesian3.fromDegreesArrayHeights(flat),
+            width: 12,
+            material: Cesium.Color.YELLOW.withAlpha(0.94),
+            depthFailMaterial: Cesium.Color.YELLOW.withAlpha(0.55),
+            clampToGround: false
+          }}
+        }}));
+        const along = Math.abs(path.distance_m[b.index] - path.distance_m[a.index]);
+        const chord = haversineMeters(a.coordinate, b.coordinate);
+        measureResult.innerHTML = `<b>${{path.label}}</b><br>Along-route: ${{along.toFixed(2)}} m<br>Horizontal chord: ${{chord.toFixed(2)}} m`;
+      }}
+      function addMeasurePick(pick) {{
+        const path = activeMeasurePath();
+        if (measurePicks.length === 2) clearMeasure();
+        measurePicks.push(pick);
+        measureEntities.push(viewer.entities.add({{
+          name: "Measured route point",
+          position: Cesium.Cartesian3.fromDegrees(pick.coordinate[0], pick.coordinate[1], displayHeight(path, pick.coordinate) + 3.0),
+          point: {{ pixelSize: 14, color: color(path.color), outlineColor: Cesium.Color.WHITE, outlineWidth: 2, disableDepthTestDistance: Number.POSITIVE_INFINITY }}
+        }}));
+        measureResult.textContent = measurePicks.length === 1 ? "Click second route point." : "";
+        drawMeasure();
+      }}
+      function setMeasureEnabled(enabled) {{
+        measureEnabled = enabled;
+        measureButton.classList.toggle("active", measureEnabled);
+        if (measureEnabled) {{
+          setBoxSelectEnabled(false);
+          measureResult.textContent = "Click first route point.";
+        }} else {{
+          measureResult.textContent = "Measure mode off.";
+        }}
+      }}
+      measureSelect.onchange = () => {{ activeMeasureIndex = Number(measureSelect.value) || 0; clearMeasure(); }};
+      measureButton.onclick = () => setMeasureEnabled(!measureEnabled);
+      clearMeasureButton.onclick = clearMeasure;
 
       function setSelectionHint(text, visible=true) {{
         selectHint.textContent = text;
@@ -293,6 +425,7 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
         selectionPreview = [];
       }}
       function setBoxSelectEnabled(enabled) {{
+        if (enabled && measureEnabled) setMeasureEnabled(false);
         boxSelectEnabled = enabled;
         document.getElementById("boxSelect").classList.toggle("active", boxSelectEnabled);
         if (boxSelectEnabled) {{
@@ -462,6 +595,11 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
 
       const boxHandler = new Cesium.ScreenSpaceEventHandler(viewer.canvas);
       boxHandler.setInputAction(movement => {{
+        if (!measureEnabled || boxSelectEnabled) return;
+        const pick = nearestMeasurePick(movement.position);
+        if (pick) addMeasurePick(pick);
+      }}, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+      boxHandler.setInputAction(movement => {{
         if (!boxSelectEnabled) return;
         dragStart = movement.position;
         updateSelectBox(dragStart, dragStart);
@@ -569,6 +707,31 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
           position: Cesium.Cartesian3.fromDegrees(end[0], end[1], endHeight),
           point: {{ pixelSize: 13, color: color(path.color), outlineColor: Cesium.Color.WHITE, outlineWidth: 2, disableDepthTestDistance: Number.POSITIVE_INFINITY }}
         }});
+        for (const marker of (path.markers || [])) {{
+          const c = marker.coordinate;
+          const markerHeight = displayHeight(path, c) + 2.0;
+          viewer.entities.add({{
+            name: `${{path.label}} ${{marker.label}}`,
+            position: Cesium.Cartesian3.fromDegrees(c[0], c[1], markerHeight),
+            billboard: {{
+              image: mmTriangleSvg,
+              width: 18,
+              height: 18,
+              verticalOrigin: Cesium.VerticalOrigin.CENTER,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }},
+            label: {{
+              text: marker.label,
+              font: "12px Segoe UI, sans-serif",
+              fillColor: Cesium.Color.WHITE,
+              outlineColor: Cesium.Color.BLACK,
+              outlineWidth: 3,
+              style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+              pixelOffset: new Cesium.Cartesian2(0, -20),
+              disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }}
+          }});
+        }}
       }}
       let curtainsVisible = true;
       let lightingEnabled = true;
@@ -600,6 +763,8 @@ def _build_html(paths, center_lon, center_lat, camera_height, token, altitude_ex
     }} catch (error) {{
       showFailure(error);
     }}
+    }}
   </script>
 </body>
 </html>"""
+

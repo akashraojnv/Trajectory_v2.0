@@ -40,13 +40,20 @@ def _match_alt_column(columns):
     return alt
 
 
+def _match_mm_column(columns):
+    return next((c for c in columns if str(c).strip() == "MM"), None)
+
+
 def load_latlon(path, progress_cb=None):
     progress = progress_cb or (lambda _m: None)
     header = pd.read_csv(path, nrows=0)
     lat_col, lon_col = _match_latlon_columns(header.columns, path)
     alt_col = _match_alt_column(header.columns)
-    usecols = [lat_col, lon_col] + ([alt_col] if alt_col else [])
+    mm_col = _match_mm_column(header.columns)
+    usecols = [lat_col, lon_col] + ([alt_col] if alt_col else []) + ([mm_col] if mm_col else [])
     chunks = []
+    mm_masks = []
+    mm_labels = []
     total = 0
     for chunk in pd.read_csv(path, usecols=usecols, chunksize=400000):
         total += len(chunk)
@@ -61,11 +68,21 @@ def load_latlon(path, progress_cb=None):
         mask = np.isfinite(lat) & np.isfinite(lon)
         if mask.any():
             chunks.append(np.column_stack([lat[mask], lon[mask], alt[mask]]))
+            if mm_col:
+                labels = chunk[mm_col].fillna("").astype(str).str.strip().to_numpy(object)[mask]
+                mm_labels.append(labels)
+                mm_masks.append(labels != "")
     if not chunks:
         raise ValueError(f"{os.path.basename(path)} has no valid latitude/longitude rows")
     arr = np.vstack(chunks)
     if len(arr) < 2:
         raise ValueError(f"{os.path.basename(path)} needs at least 2 valid points")
+    if mm_col:
+        labels = np.concatenate(mm_labels) if mm_labels else np.full(len(arr), "", dtype=object)
+        mm_mask = np.concatenate(mm_masks) if mm_masks else np.zeros(len(arr), dtype=bool)
+    else:
+        labels = np.full(len(arr), "", dtype=object)
+        mm_mask = np.zeros(len(arr), dtype=bool)
     return {
         "lat": arr[:, 0],
         "lon": arr[:, 1],
@@ -74,6 +91,9 @@ def load_latlon(path, progress_cb=None):
         "latcol": lat_col,
         "loncol": lon_col,
         "altcol": alt_col,
+        "mmcol": mm_col,
+        "mm_mask": mm_mask,
+        "mm_label": labels,
     }
 
 

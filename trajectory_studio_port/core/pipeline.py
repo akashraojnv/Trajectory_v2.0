@@ -81,6 +81,28 @@ def _common_counts_per_rev(values):
     return float(positives[0])
 
 
+def _latlon_with_mm_column(out, markers):
+    latlon = out[["Time_s", "Latitude", "Longitude", "Altitude_m"]].copy()
+    labels = np.full(len(latlon), "", dtype=object)
+    if len(latlon) == 0:
+        latlon["MM"] = labels
+        return latlon
+
+    times = latlon["Time_s"].to_numpy(float)
+    marker_times = markers.t.to_numpy(float)
+    if len(marker_times) == 0:
+        latlon["MM"] = labels
+        return latlon
+    for marker_index, marker_time in enumerate(marker_times):
+        if not np.isfinite(marker_time):
+            continue
+        row_index = int(np.nanargmin(np.abs(times - marker_time)))
+        label = f"MM-{marker_index + 1:03d}"
+        labels[row_index] = label if labels[row_index] == "" else f"{labels[row_index]},{label}"
+    latlon["MM"] = labels
+    return latlon
+
+
 def run(config, progress_cb=None):
     progress = progress_cb or (lambda _f, _m: None)
     progress(0.0, "Loading magnetic markers...")
@@ -128,12 +150,13 @@ def run(config, progress_cb=None):
                 f"using median {counts_per_rev:.4g}"
             )
         out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log, heading)
+        markers = rt.load_markers(_config_value(config, "markers_path"))
         progress(0.93, "Writing trajectory CSV outputs...")
         os.makedirs(output_dir, exist_ok=True)
         ned_path = os.path.join(output_dir, "trajectory_ned.csv")
         latlon_path = os.path.join(output_dir, "trajectory_latlon.csv")
         out.to_csv(ned_path, index=False)
-        out[["Time_s", "Latitude", "Longitude", "Altitude_m"]].to_csv(latlon_path, index=False)
+        _latlon_with_mm_column(out, markers).to_csv(latlon_path, index=False)
         log(f"wrote {ned_path}")
         log(f"wrote {latlon_path}")
         rt.structural_checks(out, meta, log)
@@ -153,7 +176,6 @@ def run(config, progress_cb=None):
             tmp.cleanup()
 
     progress(0.95, "Converting trajectory to lat/long...")
-    markers = rt.load_markers(_config_value(config, "markers_path"))
     Nm, Em, _ = rt.geodetic_to_ned(
         markers.lat.values,
         markers.lon.values,

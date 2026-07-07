@@ -46,6 +46,7 @@ METHOD (see REPORT.md for full rationale)
 import os, sys, time, argparse, glob, re, json
 import numpy as np
 import pandas as pd
+import vertical, pcto        # grade-based altitude (pignav Modules 8 & 7)
 
 # -----------------------------------------------------------------------------
 #  WGS84 geodesy  (hand-rolled; round-trips to machine precision)
@@ -419,12 +420,21 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
         scale=np.hypot(vsx,vsy)/lr; ang=np.arctan2(vsy,vsx)-np.arctan2(vry,vrx)
         ca,sa=np.cos(ang),np.sin(ang); px=No[sel]-Nr[i]; py=Eo[sel]-Er[i]
         Nc[sel]=Nm[i]+scale*(ca*px-sa*py); Ec[sel]=Em[i]+scale*(sa*px+ca*py)
-    # marker-anchored altitude (PCHIP) vs along-track distance
-    try:
-        from scipy.interpolate import PchipInterpolator
-        alt=PchipInterpolator(md, m.alt.values)(s_out)
-    except Exception:
-        alt=np.interp(s_out, md, m.alt.values)
+    # marker-anchored altitude via IMU grade integration (pignav Module 8),
+    # the grade first optimized by grade-only PCTO (pignav Module 7, vertical
+    # subset).  grade = sin(pitch) = -(travel axis Down-component in NAV); we
+    # integrate it along arc length and anchor to surveyed marker elevations,
+    # instead of splining altitude through the markers.  Horizontal N/E is
+    # untouched.
+    axn=rotate_vec(q_bn, nb)                 # travel axis in NAV (NED)
+    grade_w=-axn[i0:i1, 2]                   # sin(pitch); +ve uphill
+    grade_w=vertical.smooth_grade(grade_w)   # smooth GRADE (attitude is noisy)
+    grade_out=np.interp(s_out, Dw, grade_w)  # onto the output distance axis
+    agm_idx=np.searchsorted(s_out, md)       # md is exactly present in s_out
+    agm_D=-(m.alt.values-h0)                 # surveyed Down at markers
+    gopt=pcto.optimize_grade(s_out, grade_out, agm_idx, agm_D)
+    nodes=vertical.reconstruct(s_out, gopt, agm_idx, m.alt.values)
+    alt=np.array([nd.altitude for nd in nodes])
     Down=-(alt-h0)
     lat,lon,_=local_to_geodetic(Nc,Ec,Down,lat0,lon0,h0)
     out=pd.DataFrame({"Time_s":to,"Latitude":lat,"Longitude":lon,"Altitude_m":alt,
