@@ -1,13 +1,13 @@
 # IPIG Navigation & Trajectory Studio
 
 Reconstruct the trajectory of an inline-inspection pig (IPIG) from raw survey data.
-The tool fuses **IMU** measurements, **3-wheel odometer** counts, and surveyed **GPS
+The tool fuses **IMU** measurements, **wheel odometer** counts, and surveyed **GPS
 markers** to produce a precise horizontal trajectory and altitude profile, exported in
 both local **NED** and **WGS84 latitude/longitude/altitude** coordinates.
 
 It ships two interfaces:
 
-- a self-contained **command-line** engine (`reconstruct_trajectory.py`), and
+- a **command-line** engine (`reconstruct_trajectory.py`), and
 - a **PyQt6 desktop app** (`trajectory_studio_port/`) with data preparation, overlay
   comparison, and 2D/3D map visualization.
 
@@ -18,22 +18,17 @@ It ships two interfaces:
 - **Strapdown attitude** — quaternion integration of body rates, with re-leveling driven
   by a horizontal-travel prior.
 - **Heading** — yaw extracted about gravity with Earth-rate compensation.
-- **Odometer fusion** — robust along-track distance from up to three wheel encoders.
-  Wheels of differing encoder resolution (e.g. mixed 4-count and 8-count) are normalised
-  to a common scale before the robust median, so they combine correctly.
-- **Marker anchoring** — per-segment similarity fit of the integrated path onto surveyed
+- **Odometer fusion** - median of nonnegative wheel increments after each wheel is
+  scaled by its diameter and encoder counts per revolution. The CLI uses one common
+  calibration; the GUI accepts a separate calibration for every detected wheel.
+- **Marker anchoring** - per-segment similarity fit of the integrated path onto surveyed
   GPS fixes.
-- **Altitude** — marker-constrained, shape-preserving PCHIP vertical profile (default).
-  Two experimental opt-in modes exist:
-  - `--altitude-mode pitch-fused` integrates INS pitch between markers; on current hardware
-    the real pipe grade falls below the INS pitch noise floor, so it regresses vs PCHIP.
-  - `--altitude-mode odo-fused` caps the gyro-pitch shape by the per-segment odometer-vs-GPS
-    length excess (a ceiling that suppresses pitch noise) and blends to PCHIP by confidence.
-    It is **no-regression by construction** — where the odometer signal is below the heading
-    noise floor (all currently available datasets) it reduces exactly to PCHIP, and only
-    activates on a genuinely steep, short, heading-quiet, gyro-corroborated feature.
-  PCHIP remains the default.
+- **Altitude** - IMU travel-axis grade is smoothed and optimized against surveyed
+  marker elevations, then integrated between markers using actual distance intervals.
+  Marker elevations are exact anchors in the final profile.
 - **Output** — resampled to ~1 m spacing; NED + geodetic CSVs.
+- **GUI attitude** - plots sampled roll and pitch from the reconstructed IMU attitude
+  and relative yaw from integrated heading; yaw has no absolute north reference.
 - **GUI extras** — HEX→CSV odometer conversion, trajectory overlay/cross-track metrics,
   and interactive 2D (folium) / 3D (Cesium) maps.
 
@@ -43,9 +38,9 @@ It ships two interfaces:
 |------|------|
 | `reconstruct_trajectory.py` | Core CLI reconstruction engine (geodesy, IMU/odometer fusion, alignment, heading, attitude). |
 | `trajectory_studio_port/qt_app.py` | PyQt6 GUI entry point. |
-| `trajectory_studio_port/core/pipeline.py` | Config → reconstruction orchestration; calls the engine and altitude fusion. |
+| `trajectory_studio_port/core/pipeline.py` | Config → reconstruction orchestration; calls the engine and exposes its diagnostics. |
 | `trajectory_studio_port/core/io_loaders.py` | Auto-detect IMU/odometer/marker CSVs in a folder. |
-| `trajectory_studio_port/altitude_fusion.py` | Marker-constrained altitude/Down integration. |
+| `pcto.py`, `vertical.py` | Grade optimization and marker-anchored altitude reconstruction. |
 | `trajectory_studio_port/hex_to_odometer.py` | ODO HEX binary parser → CSV. |
 | `trajectory_studio_port/overlay_compare.py` | Cross-track metrics and NED conversion. |
 | `trajectory_studio_port/overlay_map.py`, `overlay_3d_map.py` | 2D (folium) and 3D (Cesium) map rendering. |
@@ -62,8 +57,8 @@ Python 3.10+ and:
 pip install numpy pandas scipy matplotlib PyQt6 PyQt6-WebEngine pyqtgraph folium
 ```
 
-`scipy` is optional (used for heading refinement). `folium` and `PyQt6-WebEngine` are
-optional too — the map features degrade gracefully when they are absent.
+`scipy` is required by grade optimization, vertical smoothing, and structural checks.
+`folium` and `PyQt6-WebEngine` are optional — the map features degrade gracefully when they are absent.
 
 ## Usage
 

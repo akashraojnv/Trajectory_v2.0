@@ -99,7 +99,7 @@ def _segment_bidirectional(grade, ds, zA, zB, conf):
     z_bwd = zB - (I[-1] - I)                            # anchored at B
     # blend weight from accumulated uncertainty (1-conf); exact at both ends
     var = (1.0 - np.clip(conf, 0, 100) / 100.0) + 1e-3
-    c = np.concatenate([[0.0], np.cumsum(var[:-1])])
+    c = np.concatenate([[0.0], np.cumsum(var[:-1] * ds)])
     w = c / c[-1] if c[-1] > 0 else np.linspace(0, 1, L)
     z = (1.0 - w) * z_fwd + w * z_bwd
     return z, np.abs(z_fwd - z_bwd)
@@ -114,7 +114,10 @@ def reconstruct(distance, grade, agm_idx, agm_elev, conf=None, cfg=None):
     n = grade.size
     if conf is None:
         conf = np.full(n, cfg["confidence"]["normal"])
-    ds_arr = np.gradient(distance)
+    distance = np.asarray(distance, dtype=float)
+    if n < 2 or distance.size != n or np.any(np.diff(distance) < 0) or distance[-1] <= distance[0]:
+        raise ValueError("distance and grade need at least two nondecreasing samples with positive span")
+    ds_arr = np.diff(distance)
     alt = np.full(n, np.nan)
     disagree = np.zeros(n)
 
@@ -125,23 +128,28 @@ def reconstruct(distance, grade, agm_idx, agm_elev, conf=None, cfg=None):
     # interior AGM-to-AGM segments: bidirectional
     for a, b, zA, zB in zip(aidx[:-1], aidx[1:], aelev[:-1], aelev[1:]):
         sl = slice(a, b + 1)
-        ds_seg = np.median(ds_arr[sl])
-        z, dis = _segment_bidirectional(grade[sl], ds_seg, zA, zB, conf[sl])
+        z, dis = _segment_bidirectional(grade[sl], ds_arr[a:b], zA, zB, conf[sl])
         alt[sl] = z
         disagree[sl] = dis
 
     # ends: one-sided integral from the nearest AGM (§15 confidence will drop)
     if aidx[0] > 0:
         a0 = aidx[0]
-        inc = 0.5 * (grade[:a0] + grade[1:a0 + 1]) * np.median(ds_arr[:a0 + 1])
+        inc = 0.5 * (grade[:a0] + grade[1:a0 + 1]) * ds_arr[:a0]
         alt[:a0] = aelev[0] - np.cumsum(inc[::-1])[::-1]
     if aidx[-1] < n - 1:
         aN = aidx[-1]
-        inc = 0.5 * (grade[aN:-1] + grade[aN + 1:]) * np.median(ds_arr[aN:])
+        inc = 0.5 * (grade[aN:-1] + grade[aN + 1:]) * ds_arr[aN:]
         alt[aN + 1:] = aelev[-1] + np.cumsum(inc)
 
     # §12 vertical curvature d(grade)/ds
-    dgds = np.gradient(grade, distance) if cfg["curvature"]["enabled"] else np.zeros(n)
+    if cfg["curvature"]["enabled"]:
+        unique_distance, unique_index = np.unique(distance, return_index=True)
+        unique_grade = np.interp(unique_distance, distance[unique_index], grade[unique_index])
+        dgds = np.interp(distance, unique_distance,
+                         np.gradient(unique_grade, unique_distance))
+    else:
+        dgds = np.zeros(n)
 
     # §13 physical validity + §14/§15 confidence propagation
     valid = np.abs(grade) <= cfg["max_grade"]

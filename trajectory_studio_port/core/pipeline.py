@@ -43,25 +43,6 @@ def _make_input_folder(config):
     return tmp.name, tmp
 
 
-def _attitude_placeholder(t, out):
-    if len(t) == 0:
-        t = np.asarray(out["Time_s"], dtype=float)
-    lat = np.asarray(out["Latitude"], dtype=float)
-    lon = np.asarray(out["Longitude"], dtype=float)
-    heading = np.unwrap(np.arctan2(np.gradient(lon), np.gradient(lat)))
-    zeros = np.zeros_like(t, dtype=float)
-    if heading.size != t.size:
-        heading = np.interp(t, np.linspace(t.min(), t.max(), heading.size), heading)
-    return {
-        "t": t,
-        "roll": zeros,
-        "pitch_gyro": zeros,
-        "pitch": zeros,
-        "grade_survey": zeros,
-        "yaw": heading,
-    }
-
-
 def _common_wheel_diameter(values):
     vals = [float(v) for v in (values or []) if v is not None]
     if not vals:
@@ -109,6 +90,13 @@ def run(config, progress_cb=None):
     input_dir, tmp = _make_input_folder(config)
     wheel_diams = list(_config_value(config, "wheel_diameters_m") or [0.1266])
     counts = list(_config_value(config, "counts_per_rev") or [0.0])
+    odometer_paths = list(_config_value(config, "odometer_paths") or [])
+    if len(odometer_paths) != len(wheel_diams) or len(odometer_paths) != len(counts):
+        raise ValueError("wheel calibration rows must match the odometer files")
+    names = [os.path.basename(path) for path in odometer_paths]
+    if len(set(names)) != len(names):
+        raise ValueError("odometer files must have distinct names")
+    wheel_calibrations = dict(zip(names, zip(wheel_diams, counts)))
     wheel_diam = _common_wheel_diameter(wheel_diams)
     counts_per_rev = _common_counts_per_rev(counts)
     heading = _config_value(config, "heading_refinement", None)
@@ -138,18 +126,8 @@ def run(config, progress_cb=None):
             progress(0.88, "Reconstructing trajectory from markers...")
 
     try:
-        if len(wheel_diams) > 1 and not np.allclose(wheel_diams, wheel_diams[0], rtol=0.0, atol=1e-9):
-            log(
-                "  wheel diameter rows differ; reconstruct_trajectory.py accepts one common diameter, "
-                f"using median {wheel_diam:.4f} m"
-            )
-        positive_counts = [float(v) for v in counts if float(v) > 0]
-        if len(positive_counts) > 1 and not np.allclose(positive_counts, positive_counts[0], rtol=0.0, atol=1e-9):
-            log(
-                "  counts/rev rows differ; reconstruct_trajectory.py accepts one common CPR, "
-                f"using median {counts_per_rev:.4g}"
-            )
-        out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log, heading)
+        out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
+                                   heading, wheel_calibrations=wheel_calibrations)
         markers = rt.load_markers(_config_value(config, "markers_path"))
         progress(0.93, "Writing trajectory CSV outputs...")
         os.makedirs(output_dir, exist_ok=True)
@@ -203,24 +181,24 @@ def run(config, progress_cb=None):
         "label": np.asarray([f"MM-{i+1:03d}" for i in range(len(markers))]),
     }
     length_m = float(meta.get("length_km", 0.0) * 1000.0)
+    scales = np.asarray(meta.get("segment_scales", []), dtype=float)
+    alignment = meta["alignment"]
     diagnostics = {
         "length_m": length_m,
         "n_markers": int(len(markers)),
         "method": "smoother" if heading == "marker-smooth" else "rigid",
-        "scale_med": 1.0,
-        "scale_min": 1.0,
-        "scale_max": 1.0,
-        "gyro_bias_dph": [0.0, 0.0, 0.0],
-        "align_ok": True,
-        "align_window": [float(markers.t.iloc[0]), float(markers.t.iloc[-1])],
-        "roll_deg": 0.0,
-        "pitch_deg": 0.0,
-        "align_note": "Adapted through reconstruct_trajectory.py compatibility backend.",
-        "lat0": float(meta.get("lat0", markers.lat.iloc[0])),
-        "lon0": float(meta.get("lon0", markers.lon.iloc[0])),
-        "h0": float(meta.get("h0", markers.alt.iloc[0])),
-        "wheel_diameter_m": wheel_diam,
-        "counts_per_rev": counts_per_rev,
+        "scale_med": float(np.median(scales)) if len(scales) else float("nan"),
+        "scale_min": float(np.min(scales)) if len(scales) else float("nan"),
+        "scale_max": float(np.max(scales)) if len(scales) else float("nan"),
+        "gyro_bias_dph": meta["gyro_bias_dph"],
+        "align_window": [alignment["static_start_s"], alignment["static_end_s"]],
+        "roll_deg": alignment["roll_deg"],
+        "pitch_deg": alignment["pitch_deg"],
+        "align_note": "Static alignment estimated from the selected IMU window.",
+        "lat0": float(meta["lat0"]),
+        "lon0": float(meta["lon0"]),
+        "h0": float(meta["h0"]),
+        "wheel_calibrations": wheel_calibrations,
         "output_dir": output_dir,
         "trajectory_ned_path": ned_path,
         "trajectory_latlon_path": latlon_path,
@@ -231,7 +209,7 @@ def run(config, progress_cb=None):
     result = {
         "trajectory": trajectory,
         "markers": marker_data,
-        "attitude": _attitude_placeholder(trajectory["t"], out),
+        "attitude": meta["attitude"],
         "diagnostics": diagnostics,
         "metrics": metrics,
         "out": out,

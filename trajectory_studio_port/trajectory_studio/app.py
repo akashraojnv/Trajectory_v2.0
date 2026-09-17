@@ -558,7 +558,7 @@ class TrajectoryPage(QWidget):
             for key, color, label in (
                 ("roll", PALETTE["blue"], "Roll"),
                 ("pitch", PALETTE["green"], "Pitch"),
-                ("yaw", PALETTE["amber"], "Yaw"),
+                ("yaw", PALETTE["amber"], "Relative yaw"),
             ):
                 self.attitude_plot.plot(x, np.degrees(att[key][::att_step]), pen=pg.mkPen(color, width=1.4), name=label)
         self.geo_plot.clear()
@@ -593,7 +593,7 @@ class TrajectoryPage(QWidget):
         spacing_text = "every INS row" if spacing_value is None else f"{spacing_value:.2f} m"
         self.diagnostics.setPlainText(
             "ALIGNMENT\n"
-            f"Status             {'confirmed' if d.get('align_ok') else 'review required'}\n"
+            f"Status             estimated\n"
             f"Window             {d['align_window'][0]:.1f} - {d['align_window'][1]:.1f} s\n"
             f"Roll / pitch       {d['roll_deg']:.3f} deg / {d['pitch_deg']:.3f} deg\n"
             f"Gyro bias          [{bias}] deg/hour\n"
@@ -662,10 +662,8 @@ class TrajectoryPage(QWidget):
             {
                 "Time_s": t[idx],
                 "roll_deg": np.degrees(a["roll"][idx]),
-                "pitch_gyro_deg": np.degrees(a["pitch_gyro"][idx]),
                 "pitch_deg": np.degrees(a["pitch"][idx]),
-                "grade_survey_deg": np.degrees(a["grade_survey"][idx]),
-                "yaw_deg": np.degrees(a["yaw"][idx]) % 360.0,
+                "relative_yaw_deg": np.degrees(a["yaw"][idx]) % 360.0,
             }
         ).to_csv(path, index=False)
         self.window.statusBar().showMessage(f"Saved {len(idx):,} attitude rows", 5000)

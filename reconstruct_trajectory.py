@@ -40,7 +40,7 @@ METHOD (see REPORT.md for full rationale)
   5. robust 3-wheel odometer fusion -> along-track distance
   6. integrate distance along heading -> raw N/E
   7. per-segment similarity anchoring onto the surveyed markers
-  8. marker-anchored (PCHIP) altitude ; resample to ~1 m ; emit NED + geodetic
+  8. marker-anchored grade-integrated altitude ; resample to ~1 m ; emit NED + geodetic
 ==============================================================================
 """
 import os, sys, time, argparse, glob, re, json
@@ -261,7 +261,7 @@ def load_markers(path, duplicate_tolerance_m=0.25):
         rows.append([tm,g.lat.mean(),g.lon.mean(),g.alt.mean()])
     return pd.DataFrame(rows,columns=['t','lat','lon','alt'])
 
-def load_odometer_distance(input_dir, t_grid, K, log, bin_dt=1.0, files=None):
+def load_odometer_distance(input_dir, t_grid, K, log, bin_dt=1.0, files=None, return_counts=False):
     files=files or discover_input_files(input_dir)['odometers']
     if not files: raise SystemExit("no odometer_*_data.csv found")
     log(f"  odometers: {[os.path.basename(f) for f in files]}")
@@ -274,10 +274,12 @@ def load_odometer_distance(input_dir, t_grid, K, log, bin_dt=1.0, files=None):
     for f in files:
         h=pd.read_csv(f,nrows=3); tc=_find(h.columns,'time'); cc=_find(h.columns,'count')
         o=pd.read_csv(f,usecols=[tc,cc]).to_numpy(np.float64)
-        dist_edges.append(np.interp(edges, o[:,0], o[:,1]*K, left=0.0, right=o[-1,1]*K))
+        dist_edges.append(np.interp(edges, o[:,0], o[:,1], left=0.0, right=o[-1,1]))
     inc=np.clip(np.array([np.diff(d) for d in dist_edges]),0,None)
-    Dedge=np.concatenate([[0.0],np.cumsum(np.median(inc,axis=0))])
-    return np.interp(t_grid, edges, Dedge)
+    scales=np.broadcast_to(np.asarray(K,dtype=float),(len(files),))
+    Dedge=np.r_[0.0,np.cumsum(np.median(inc*scales[:,None],axis=0))]
+    distance=np.interp(t_grid,edges,Dedge)
+    return (distance,edges,inc) if return_counts else distance
 
 def select_counts_per_rev(D_counts, t, markers, Nm, Em, requested, wheel_diam, log):
     """Choose the common 4/8-count encoder convention from marker geometry."""
@@ -318,7 +320,7 @@ def build_attitude(t, acc, dang, t_launch, log):
     dq=dang_to_quat(dang-bias)
     q_bn=quat_mul(q0[None,:], prefix_quat(dq))
     q_bn/=np.linalg.norm(q_bn,axis=1,keepdims=True)
-    return q_bn, bias
+    return q_bn, bias, dict(static_start_s=float(t[s0]), static_end_s=float(t[min(s0+W-1,len(t)-1)]), alignment_q=q0)
 
 def relevel(q_bn, nb, tau, dt_s=0.01, step=None, log=print):
     """Complementary correction: drive travel-axis elevation to 0 (horizontal-travel
@@ -344,7 +346,7 @@ def relevel(q_bn, nb, tau, dt_s=0.01, step=None, log=print):
 #  main reconstruction
 # -----------------------------------------------------------------------------
 def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
-                heading_refinement='marker-smooth'):
+                heading_refinement='marker-smooth', wheel_calibrations=None):
     files=discover_input_files(input_dir)
     log("[1/6] loading IMU ..."); t,acc,dang=load_ins(files['ins'],log)
     m=load_markers(files['markers'])
@@ -359,7 +361,7 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
     lat0,lon0,h0=float(m.lat.iloc[0]),float(m.lon.iloc[0]),float(m.alt.iloc[0])
     log(f"  markers: {len(m)}  run window {t_lo:.0f}..{t_hi:.0f}s  origin ({lat0:.5f},{lon0:.5f},{h0:.2f})")
 
-    log("[2/6] strapdown attitude ..."); q_bn,bias=build_attitude(t,acc,dang,t_lo,log)
+    log("[2/6] strapdown attitude ..."); q_bn,bias,alignment=build_attitude(t,acc,dang,t_lo,log)
     run=(t>=t_lo)&(t<=t_hi); nb=dang[run][::200].mean(0); nb/=np.linalg.norm(nb)
 
     log("[3/6] re-leveling attitude (horizontal-travel prior) ...")
@@ -380,14 +382,31 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
     log(f"  heading handedness sign = {axis_sign:+d}")
 
     log("[5/6] odometer fusion -> distance ...")
-    D_counts=load_odometer_distance(input_dir, t, 1.0, log, files=files['odometers'])
-    counts_per_rev=select_counts_per_rev(D_counts,t,m,Nm,Em,counts_per_rev,wheel_diam,log)
-    D=D_counts*(np.pi*wheel_diam/counts_per_rev)
+    D_counts,edges,counts_inc=load_odometer_distance(input_dir,t,1.0,log,files=files['odometers'],return_counts=True)
+    if wheel_calibrations is not None:
+        expected={os.path.basename(path) for path in files['odometers']}
+        if set(wheel_calibrations)!=expected:
+            raise ValueError(f"wheel calibrations must match discovered odometers: {sorted(expected)}")
+    if wheel_calibrations is None:
+        counts_per_rev=select_counts_per_rev(D_counts,t,m,Nm,Em,counts_per_rev,wheel_diam,log)
+        scales=np.full(len(files['odometers']),np.pi*wheel_diam/counts_per_rev)
+    else:
+        scales=[]
+        for path,inc in zip(files['odometers'],counts_inc):
+            diameter,cpr=wheel_calibrations[os.path.basename(path)]
+            diameter=float(diameter)
+            if diameter<=0: raise ValueError(f'wheel diameter must be positive: {path}')
+            wheel_counts=np.interp(t,edges,np.r_[0.0,np.cumsum(inc)])
+            cpr=select_counts_per_rev(wheel_counts,t,m,Nm,Em,cpr if cpr else 'auto',diameter,log)
+            scales.append(np.pi*diameter/cpr)
+            log(f'  {os.path.basename(path)}: diameter={diameter:.4f} m, counts/rev={cpr:g}')
+        scales=np.asarray(scales)
+    D=np.interp(t,edges,np.r_[0.0,np.cumsum(np.median(counts_inc*scales[:,None],axis=0))])
     log(f"  along-track distance MM-first..MM-last = {(np.interp(t_hi,t,D)-np.interp(t_lo,t,D))/1000:.3f} km")
 
     log("[6/6] integrate + anchor + resample ...")
     d_lo=np.interp(t_lo,t,D)
-    i0=np.searchsorted(t,t_lo); i1=np.searchsorted(t,t_hi)+1
+    i0=np.searchsorted(t,t_lo); i1=min(len(t),np.searchsorted(t,t_hi)+1)
     tw=t[i0:i1]; Dw=D[i0:i1]-d_lo; hw=heading[i0:i1]
     md=np.interp(mt,t,D)-d_lo
     if np.any(np.diff(md)<=0):
@@ -410,14 +429,14 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
         s_out=np.union1d(np.arange(0,Dw[-1]+1e-9,float(step_m)), md)
         No=np.interp(s_out,Dw,Nraw); Eo=np.interp(s_out,Dw,Eraw); to=np.interp(s_out,Dw,tw)
     seg=np.clip(np.searchsorted(md,s_out,side='right')-1,0,len(mt)-2)
-    Nc=np.empty_like(No); Ec=np.empty_like(Eo)
+    Nc=np.empty_like(No); Ec=np.empty_like(Eo); segment_scales=[]
     for i in range(len(mt)-1):
         sel=seg==i
         if not sel.any(): continue
         vrx,vry=Nr[i+1]-Nr[i],Er[i+1]-Er[i]; vsx,vsy=Nm[i+1]-Nm[i],Em[i+1]-Em[i]
         lr=np.hypot(vrx,vry)
         if lr<1e-9: Nc[sel],Ec[sel]=Nm[i],Em[i]; continue
-        scale=np.hypot(vsx,vsy)/lr; ang=np.arctan2(vsy,vsx)-np.arctan2(vry,vrx)
+        scale=np.hypot(vsx,vsy)/lr; segment_scales.append(float(scale)); ang=np.arctan2(vsy,vsx)-np.arctan2(vry,vrx)
         ca,sa=np.cos(ang),np.sin(ang); px=No[sel]-Nr[i]; py=Eo[sel]-Er[i]
         Nc[sel]=Nm[i]+scale*(ca*px-sa*py); Ec[sel]=Em[i]+scale*(sa*px+ca*py)
     # marker-anchored altitude via IMU grade integration (pignav Module 8),
@@ -439,7 +458,18 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
     lat,lon,_=local_to_geodetic(Nc,Ec,Down,lat0,lon0,h0)
     out=pd.DataFrame({"Time_s":to,"Latitude":lat,"Longitude":lon,"Altitude_m":alt,
                       "North_m":Nc,"East_m":Ec,"Down_m":Down})
-    meta=dict(lat0=lat0,lon0=lon0,h0=h0,Nm=Nm,Em=Em,length_km=Dw[-1]/1000.0)
+    stride=max(1,int(round(1.0/dt)))
+    ai=np.unique(np.r_[np.arange(i0,i1,stride),i1-1])
+    qa=q_bn[ai]; qw,qx,qy,qz=qa.T
+    roll=np.arctan2(2*(qw*qx+qy*qz),1-2*(qx*qx+qy*qy))
+    pitch=np.arcsin(np.clip(2*(qw*qy-qz*qx),-1,1))
+    attitude=dict(t=t[ai],roll=roll,pitch=pitch,yaw=np.interp(t[ai],tw,hw))
+    w,x,y,z=alignment.pop('alignment_q')
+    alignment.update(roll_deg=float(np.degrees(np.arctan2(2*(w*x+y*z),1-2*(x*x+y*y)))),
+                     pitch_deg=float(np.degrees(np.arcsin(np.clip(2*(w*y-z*x),-1,1)))))
+    meta=dict(lat0=lat0,lon0=lon0,h0=h0,Nm=Nm,Em=Em,length_km=Dw[-1]/1000.0,
+              gyro_bias_dph=(bias/dt*np.degrees(1)*3600).tolist(),
+              alignment=alignment,segment_scales=segment_scales,attitude=attitude)
     return out, meta
 
 def _marker_smooth_heading(hw, distance, marker_distance, Nraw, Eraw, Nm, Em, log,
@@ -473,6 +503,7 @@ def _marker_smooth_heading(hw, distance, marker_distance, Nraw, Eraw, Nm, Em, lo
 def _heading_sign(t, dpsi, mt, Nm, Em):
     """choose +/-1 so reconstructed per-segment turns agree with marker-chord turns."""
     def wrap(x): return (x+np.pi)%(2*np.pi)-np.pi
+    if len(mt)<4: return 1
     idx=np.clip(np.searchsorted(t,mt),0,len(dpsi)-1)
     h=np.cumsum(dpsi)
     seg=[]
@@ -481,7 +512,9 @@ def _heading_sign(t, dpsi, mt, Nm, Em):
         if b<=a: seg.append(0.0); continue
         seg.append(np.arctan2(np.sin(h[a:b]).mean(),np.cos(h[a:b]).mean()))
     seg=np.array(seg); chord=np.arctan2(np.diff(Em),np.diff(Nm))
-    c=np.corrcoef(wrap(np.diff(chord)), wrap(np.diff(seg)))[0,1]
+    chord_turn=wrap(np.diff(chord)); gyro_turn=wrap(np.diff(seg))
+    if np.std(chord_turn)<1e-12 or np.std(gyro_turn)<1e-12: return 1
+    c=np.corrcoef(chord_turn,gyro_turn)[0,1]
     return 1 if (np.isnan(c) or c>=0) else -1
 
 # -----------------------------------------------------------------------------
