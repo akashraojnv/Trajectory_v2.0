@@ -15,7 +15,7 @@ class Config:
     wheel_diameters_m: list
     counts_per_rev: list
     latitude_deg: float | None = None
-    forward_axis: str = "+X"
+    forward_axis: str = "auto"
     refine_heading: bool = False
     leveling_tau: float = 600.0
     output_spacing_m: float | None = 1.0
@@ -127,7 +127,9 @@ def run(config, progress_cb=None):
 
     try:
         out, meta = rt.reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
-                                   heading, wheel_calibrations=wheel_calibrations)
+                                   heading, wheel_calibrations=wheel_calibrations,
+                                   latitude_deg=_config_value(config, "latitude_deg"),
+                                   forward_axis=_config_value(config, "forward_axis", "auto"))
         markers = rt.load_markers(_config_value(config, "markers_path"))
         progress(0.93, "Writing trajectory CSV outputs...")
         os.makedirs(output_dir, exist_ok=True)
@@ -195,6 +197,9 @@ def run(config, progress_cb=None):
         "roll_deg": alignment["roll_deg"],
         "pitch_deg": alignment["pitch_deg"],
         "align_note": "Static alignment estimated from the selected IMU window.",
+        "forward_axis": meta["forward_axis"],
+        "travel_axis_body": meta["travel_axis_body"],
+        "earth_rate_latitude_deg": meta["earth_rate_latitude_deg"],
         "lat0": float(meta["lat0"]),
         "lon0": float(meta["lon0"]),
         "h0": float(meta["h0"]),

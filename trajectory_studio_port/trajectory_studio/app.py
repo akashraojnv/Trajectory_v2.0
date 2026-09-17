@@ -220,7 +220,8 @@ class TrajectoryPage(QWidget):
         self.latitude.setSpecialValueText("Auto")
         self.latitude.setValue(-90)
         self.forward_axis = QComboBox()
-        self.forward_axis.addItems(["+X", "+Y", "-X", "-Y"])
+        self.forward_axis.addItems(["auto", "+X", "+Y", "-X", "-Y"])
+        self.forward_axis.setItemText(0, "Auto (from IMU)")
         self.leveling_tau = QDoubleSpinBox()
         self.leveling_tau.setRange(10, 10000)
         self.leveling_tau.setDecimals(0)
@@ -472,7 +473,7 @@ class TrajectoryPage(QWidget):
             wheel_diameters_m=[row[1].value() / 1000.0 for row in self.wheel_rows],
             counts_per_rev=[row[2].value() for row in self.wheel_rows],
             latitude_deg=latitude,
-            forward_axis=self.forward_axis.currentText(),
+            forward_axis="auto" if self.forward_axis.currentIndex() == 0 else self.forward_axis.currentText(),
             refine_heading=self.refine.isChecked(),
             leveling_tau=self.leveling_tau.value(),
             output_spacing_m=None if self.output_spacing_all_rows.isChecked() else self.output_spacing.value(),
@@ -603,6 +604,8 @@ class TrajectoryPage(QWidget):
             f"Path length        {d['length_m'] / 1000:.3f} km\n"
             f"Output rows        {d.get('output_rows', len(t['N'])):,}\n"
             f"Output spacing     {spacing_text}\n"
+            f"IMU forward axis   {d['forward_axis']} ({d['travel_axis_body']})\n"
+            f"Earth-rate lat     {d['earth_rate_latitude_deg']:.7f} deg\n"
             f"Marker count       {d['n_markers']}\n"
             f"Scale min / med / max  {d['scale_min']:.4f} / {d['scale_med']:.4f} / {d['scale_max']:.4f}\n\n"
             "ORIGIN\n"

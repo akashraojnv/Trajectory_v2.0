@@ -345,8 +345,32 @@ def relevel(q_bn, nb, tau, dt_s=0.01, step=None, log=print):
 # -----------------------------------------------------------------------------
 #  main reconstruction
 # -----------------------------------------------------------------------------
+def _travel_axis(forward_axis, dang, run):
+    axes = {
+        "+X": np.array([1., 0., 0.]), "+Y": np.array([0., 1., 0.]),
+        "-X": np.array([-1., 0., 0.]), "-Y": np.array([0., -1., 0.]),
+    }
+    if forward_axis == "auto":
+        axis = dang[run][::200].mean(0)
+        norm = np.linalg.norm(axis)
+        if not np.isfinite(norm) or norm < 1e-12:
+            raise ValueError("cannot infer IMU forward axis; select a body axis explicitly")
+        return axis / norm
+    if forward_axis not in axes:
+        raise ValueError(f"IMU forward axis must be auto, +X, +Y, -X, or -Y: {forward_axis}")
+    return axes[forward_axis]
+
+
+def _earth_rate_latitude(latitude_deg, marker_latitude_deg):
+    latitude = float(marker_latitude_deg if latitude_deg is None else latitude_deg)
+    if not np.isfinite(latitude) or not -90.0 <= latitude <= 90.0:
+        raise ValueError("launcher latitude must be between -90 and 90 degrees")
+    return latitude
+
+
 def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
-                heading_refinement='marker-smooth', wheel_calibrations=None):
+                heading_refinement='marker-smooth', wheel_calibrations=None,
+                latitude_deg=None, forward_axis='auto'):
     files=discover_input_files(input_dir)
     log("[1/6] loading IMU ..."); t,acc,dang=load_ins(files['ins'],log)
     m=load_markers(files['markers'])
@@ -362,7 +386,11 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
     log(f"  markers: {len(m)}  run window {t_lo:.0f}..{t_hi:.0f}s  origin ({lat0:.5f},{lon0:.5f},{h0:.2f})")
 
     log("[2/6] strapdown attitude ..."); q_bn,bias,alignment=build_attitude(t,acc,dang,t_lo,log)
-    run=(t>=t_lo)&(t<=t_hi); nb=dang[run][::200].mean(0); nb/=np.linalg.norm(nb)
+    run=(t>=t_lo)&(t<=t_hi)
+    nb=_travel_axis(forward_axis,dang,run)
+    earth_rate_latitude=_earth_rate_latitude(latitude_deg,lat0)
+    log(f"  IMU forward axis: {forward_axis} -> {nb.tolist()}")
+    log(f"  Earth-rate latitude: {earth_rate_latitude:.7f} deg")
 
     log("[3/6] re-leveling attitude (horizontal-travel prior) ...")
     q_bn=relevel(q_bn, nb, tau, dt_s=dt, log=log)
@@ -377,7 +405,7 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
     Nm,Em,_=geodetic_to_ned(m.lat.values,m.lon.values,m.alt.values,lat0,lon0,h0)
     axis_sign=_heading_sign(t,dpsi,mt,Nm,Em)
     OMEGA=7.292115e-5
-    dpsi=axis_sign*dpsi + OMEGA*np.sin(np.radians(lat0))*dt   # Earth-rate after sign fix
+    dpsi=axis_sign*dpsi + OMEGA*np.sin(np.radians(earth_rate_latitude))*dt   # Earth-rate after sign fix
     heading=np.cumsum(dpsi)
     log(f"  heading handedness sign = {axis_sign:+d}")
 
@@ -469,7 +497,9 @@ def reconstruct(input_dir, wheel_diam, counts_per_rev, tau, step_m, log,
                      pitch_deg=float(np.degrees(np.arcsin(np.clip(2*(w*y-z*x),-1,1)))))
     meta=dict(lat0=lat0,lon0=lon0,h0=h0,Nm=Nm,Em=Em,length_km=Dw[-1]/1000.0,
               gyro_bias_dph=(bias/dt*np.degrees(1)*3600).tolist(),
-              alignment=alignment,segment_scales=segment_scales,attitude=attitude)
+              alignment=alignment,segment_scales=segment_scales,attitude=attitude,
+              forward_axis=forward_axis,travel_axis_body=nb.tolist(),
+              earth_rate_latitude_deg=earth_rate_latitude)
     return out, meta
 
 def _marker_smooth_heading(hw, distance, marker_distance, Nraw, Eraw, Nm, Em, log,
@@ -637,6 +667,10 @@ def main():
     ap.add_argument('--counts-per-rev',default='auto',
                     help="encoder counts/revolution, or 'auto' (default)")
     ap.add_argument('--leveling-tau',type=float,default=600.0, help='re-leveling time constant (s)')
+    ap.add_argument('--latitude',type=float,default=None,
+                    help='launcher latitude for Earth-rate correction (default: first marker)')
+    ap.add_argument('--forward-axis',choices=['auto','+X','+Y','-X','-Y'],default='auto',
+                    help='IMU body axis pointing forward (default: infer from IMU)')
     ap.add_argument('--step-m',type=float,default=1.0, help='output spacing (m)')
     ap.add_argument('--plot',action='store_true')
     ap.add_argument('--heading-refinement',choices=['none','marker-smooth'],default='marker-smooth',
@@ -651,7 +685,8 @@ def main():
     def log(s): print(s,flush=True)
     t0=time.time()
     out,meta=reconstruct(a.input,a.wheel_diameter,a.counts_per_rev,a.leveling_tau,a.step_m,log,
-                         heading_refinement=a.heading_refinement)
+                         heading_refinement=a.heading_refinement,
+                         latitude_deg=a.latitude,forward_axis=a.forward_axis)
     nedp=os.path.join(outdir,'trajectory_ned.csv'); out.to_csv(nedp,index=False)
     ll=out[['Time_s','Latitude','Longitude','Altitude_m']]
     llp=os.path.join(outdir,'trajectory_latlon.csv'); ll.to_csv(llp,index=False)
